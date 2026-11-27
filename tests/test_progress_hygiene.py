@@ -830,6 +830,61 @@ class QualityTests(unittest.TestCase):
             self.assertEqual((row["before"], row["after"], row["removed"], row["added"]), (1, 0, 1, 0))
             self.assertEqual(delta["new"], [])
 
+    def test_placement_linkage_and_void_function_checks(self):
+        """Units filed in unk, away from their header or away from their family unit (misplaced_unit); a free
+        function's prototype in a header other than the one named after its unit (duplicate_decl); a function cast to
+        void * outside a call argument (void_function; as an argument it is void_arg); a hand-written .ctors entry
+        (static_init); and a C++ function defined under extern "C" when symbols.txt has only its mangled name
+        (extern_c_cxx)."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = {
+                "config/G/config.yml": "symbols: config/G/symbols.txt\nsplits: config/G/splits.txt\n",
+                "config/G/splits.txt": "widget/TWidget.cpp:\n\t.text       start:0x80003100 end:0x80003200\n\n"
+                                       "system/heap.cpp:\n\t.text       start:0x80003200 end:0x80003300\n",
+                "config/G/symbols.txt": "widget_reset__FP7TWidget = .text:0x80003100; // type:function size:0x10\n"
+                                        "spawn_hit_effect__Fv = .text:0x80003110; // type:function size:0x10\n"
+                                        "heap_free__FPv = .text:0x80003200; // type:function size:0x10\n",
+                "include/widget/TWidget.h": "class TWidget {\npublic:\n    void *on_hit;\n};\n"
+                                            "void register_callback(void *callback);\nvoid heap_free(void *block);\n",
+                "include/system/heap.h": "void heap_free(void *);\n",
+                "include/frontend/TCard.h": "class TCard {\n};\n",
+                "src/system/heap.cpp": '#include "system/heap.h"\nvoid heap_free(void *block) { }\n',
+                "src/widget/TWidget.cpp": '#include "widget/TWidget.h"\nvoid spawn_hit_effect(void) { }\n'
+                                          'extern "C" {\nvoid widget_reset(TWidget *w) {\n'
+                                          "    w->on_hit = (void *)spawn_hit_effect;\n"
+                                          "    register_callback((void *)spawn_hit_effect);\n}\n}\n"
+                                          '__declspec(section ".ctors") static void *const init = '
+                                          "(void *)__sinit_TWidget_cpp;\n",
+                "src/widget/TWidgetPanel.cpp": "void panel(void) { }\n",
+                "src/enemy/TWidgetPanelDraw.cpp": "void panel_draw(void) { }\n",
+                "src/menu/TCard.cpp": '#include "frontend/TCard.h"\n',
+                "src/unk/TWidgetTimer.cpp": "void timer(void) { }\n",
+            }
+            for rel, text in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text, encoding="utf-8")
+            git(root, "init", "-q")
+            git(root, "commit", "-q", "--allow-empty", "-m", "Start")
+            git(root, "add", ".")
+            git(root, "commit", "-q", "-m", "Add units")
+            project = self.project(root)
+            counts = {r["key"]: r["count"] for r in quality.audit(project, "decomp", revision="HEAD")["counts"]}
+            self.assertEqual({key: counts[key] for key in ("misplaced_unit", "duplicate_decl", "void_function",
+                                                           "void_arg", "static_init", "extern_c_cxx")},
+                             {"misplaced_unit": 3, "duplicate_decl": 1, "void_function": 1, "void_arg": 1,
+                              "static_init": 1, "extern_c_cxx": 1})
+            new = {(f["key"], f["path"], f["line"], f["text"])
+                   for f in quality.compare(project, "decomp", "HEAD~1", "HEAD")["new"]}
+            self.assertLessEqual({
+                ("misplaced_unit", "src/unk/TWidgetTimer.cpp", 1, "TWidgetTimer.cpp (in unk)"),
+                ("misplaced_unit", "src/menu/TCard.cpp", 1, "TCard.cpp (header in frontend)"),
+                ("misplaced_unit", "src/enemy/TWidgetPanelDraw.cpp", 1, "TWidgetPanelDraw.cpp (TWidgetPanel in widget)"),
+                ("duplicate_decl", "include/widget/TWidget.h", 6, "heap_free (also in heap.h)"),
+                ("void_function", "src/widget/TWidget.cpp", 5, "(void *)spawn_hit_effect"),
+                ("static_init", "src/widget/TWidget.cpp", 9, "__sinit_TWidget_cpp"),
+                ("extern_c_cxx", "src/widget/TWidget.cpp", 4, 'extern "C" widget_reset')}, new)
+
     def test_header_extern_c_trusts_a_library_definition_under_extern_c(self):
         """A library C++ unit that defines a function under `extern "C"` (a block or a prefix) gives it C linkage,
         so the header's extern "C" on it is no debt; a definition taking C linkage only from the header, and a game
@@ -976,7 +1031,8 @@ class QualityTests(unittest.TestCase):
             self.assertEqual(counts["param_name_split"], 3)
             scans = {rel: quality._scan(rel, text, quality.patterns(), None) for rel, text in files.items()
                      if not rel.startswith("libs/")}
-            library = {"libs/sdk/wait.c": quality.signatures(quality._Source(files["libs/sdk/wait.c"]))}
+            library = quality._library_facts({"libs/sdk/wait.c": files["libs/sdk/wait.c"]}, quality.TREE_CHECKS,
+                                             ["libs"])
             found = quality._relations(scans, quality.TREE_CHECKS, [], None, library)
             self.assertEqual(sorted(found["include/widget.h"]), [
                 (3, "param_name_split", "arg0 (value at widget.cpp:2)"),

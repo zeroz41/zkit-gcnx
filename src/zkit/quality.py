@@ -79,6 +79,14 @@ DEFAULT_PATTERNS: tuple[Pattern, ...] = (
     # a member written as a C function on a `self` receiver (`self_params`)
     _p("self_param", "self receivers in C++ files (void widget_draw(TWidget *self))", _NEVER, "linkage",
        blocks_port=False),
+    # a definition under extern "C" whose symbol is mangled: CodeWarrior keeps the C++ linkage of an earlier
+    # prototype, so the build matches while the source says C (`extern_c_defined` against the config)
+    _p("extern_c_cxx", 'C++ functions defined under extern "C" (extern "C" { void widget_reset(TWidget *w) {)',
+       _NEVER, "linkage", blocks_port=False, sources_only=True),
+    # a pointer placed in .ctors by hand: the compiler writes a unit's static initializer and its entry from the
+    # file's global constructors and initialized data (`static_inits`)
+    _p("static_init", "hand-written static initializers (__declspec(section \".ctors\") ... = __sinit_x_cpp;)",
+       _NEVER, "linkage", blocks_port=False, sources_only=True, needle=r"ctors"),
     # A hand-mangled spelling names its callee in full: spelling debt that does not hide what the code does.
     _p("mangled_member", "hand-mangled member names (CodeWarrior)",
        r"\b[A-Za-z_]\w*?__\d+[A-Za-z_]\w*?F\w*\b", "linkage", blocks_port=False),
@@ -164,6 +172,9 @@ DEFAULT_PATTERNS: tuple[Pattern, ...] = (
     # judged over every file: a pointer cast to a class neither derived from nor a base of its own
     _p("cross_cast", "pointers cast to an unrelated class (TPlayer *p; ((TWidget *)p)->f())", _NEVER, "types"),
     _p("void_arg", "void * casts on call arguments (f((void *)widget))", _NEVER, "types", needle=r"void"),
+    # judged over every file: a function's name cast to void *, put in a void * variable, or stored in a field
+    # declared void * (`void_function_candidates`, `void_functions`)
+    _p("void_function", "functions kept as void * (params->on_hit = (void *)spawn_hit_effect;)", _NEVER, "types"),
     _p("void_table", "tables of void pointers (void *handlers[] = {)",
        r"\bvoid\s*\*\s*(?:const\s+)?(?!(?i:\w*(?:vt|vtable|vtbl)))\w+\s*\[[^\]\n]*\]\s*(?:\[[^\]\n]*\]\s*)*=\s*\{",
        "types", needle=r"void"),
@@ -233,7 +244,13 @@ DEFAULT_PATTERNS: tuple[Pattern, ...] = (
     _p("local_class", "classes declared in C++ source files instead of a header", _NEVER, "placement",
        blocks_port=False, sources_only=True),
     _p("duplicate_class", "classes declared in more than one file", _NEVER, "placement", blocks_port=False),
+    # a free function's prototype in a second header, or twice in one (`repeated_prototypes`)
+    _p("duplicate_decl", "functions declared in more than one header", _NEVER, "placement", blocks_port=False),
     _p("misowned_member", "member functions that belong to another class", _NEVER, "placement", blocks_port=False),
+    # a unit (or a header no unit is named after) in an unk folder, a unit whose header is in another folder, and a
+    # family's part (Family_Part, FamilyPart) away from its family's folder (`misplaced_units`)
+    _p("misplaced_unit", "units filed in the wrong folder (unk/TWidgetTimer.cpp, enemy/wolf/TWidget.cpp)", _NEVER,
+       "placement", blocks_port=False),
     _p("inline_asm", "assembly in source (asm blocks, __asm__)",
        r"\basm\s*\{|\b__asm__\b|\basm\s+[\w\s\*&:~<>,]+?\w+\s*\([^;]*\)\s*\{", "asm"),
 )
@@ -244,6 +261,9 @@ DISPLAY = {   # key -> (name, example)
     "header_extern_c": ('extern "C" on C++ functions in headers', 'extern "C" void widget_update(TWidget *);'),
     "local_decl": ("Prototypes and externs in source files", "void heap_free(void *);"),
     "self_param": ("self receivers in C++", "void widget_draw(TWidget *self)"),
+    "extern_c_cxx": ('C++ functions defined under extern "C"', 'extern "C" { void widget_reset(TWidget *w) {'),
+    "static_init": ("Hand-written static initializers",
+                    '__declspec(section ".ctors") static void *const init = (void *)__sinit_TWidget_cpp;'),
     "mangled_member": ("Hand-mangled member names", "update__6TEnemyFv"),
     "mangled_free": ("Hand-mangled free functions", "helper__Fv"),
     "mangled_itanium": ("Itanium-mangled names", "_ZN6TEnemy6updateEv"),
@@ -273,6 +293,7 @@ DISPLAY = {   # key -> (name, example)
     "pointer_as_int": ("Pointers and addresses cast to integers", "f((saddr)&pos), (u32)widget"),
     "cross_cast": ("Pointers cast to an unrelated class", "TPlayer *p; ((TWidget *)p)->f()"),
     "void_arg": ("void * casts on arguments", "f((void *)widget)"),
+    "void_function": ("Functions kept as void *", "params->on_hit = (void *)spawn_hit_effect;"),
     "void_table": ("Tables of void pointers", "void *handlers[] = {"),
     "byte_new": ("Allocations by byte count", "operator new(0x1C)"),
     "cast_macro": ("Function macros that cast their arguments", "#define HP(p) (((TObjChara *)(p))->hp)"),
@@ -301,7 +322,9 @@ DISPLAY = {   # key -> (name, example)
     "address_unit": ("Units named after an address", "TEnemy_80123456.cpp"),
     "local_class": ("Classes declared in source files", "struct EnemyView : TObject {"),
     "duplicate_class": ("Classes declared in more than one file", "class TEnemy {"),
+    "duplicate_decl": ("Functions declared in more than one header", "void heap_free(void *); (two headers)"),
     "misowned_member": ("Members that belong to another class", "TWidget::set_sound_volume(int)"),
+    "misplaced_unit": ("Units filed in the wrong folder", "unk/TWidgetTimer.cpp, enemy/wolf/TWidget.cpp"),
     "inline_asm": ("Inline assembly", "asm { ... }"),
 }
 GROUP_TITLES = {"linkage": "Linkage", "layout": "Layout", "types": "Types", "decompiler": "Decompiler output",
@@ -813,6 +836,57 @@ def address_unit(rel: str, image: tuple[int, int] | None) -> list[tuple[int, str
     if image and any(image[0] <= int(m[1], 16) < image[1] for m in _UNIT_ADDRESS.finditer(path.stem)):
         return [(1, path.name)]
     return []
+
+
+_UNIT_SUFFIXES = {".c", ".cc", ".cp", ".cpp", ".cxx"}
+
+
+def misplaced_units(paths: Iterable[str]) -> dict[str, list[tuple[int, str, str]]]:
+    """misplaced_unit by file: a unit in a folder named unk (not sorted yet) and a header there that no unit is
+    named after, a unit whose header (the one header with its name) is in another folder, and a unit named as a
+    part of a family (Family_Part, or FamilyPart where the family name has two words or more) whose family unit is
+    in another folder that is not a parent of this one. Folders are compared under the top folder (src/ and
+    include/, which mirror each other)."""
+    paths = list(paths)
+    folder = lambda rel: "/".join(Path(rel).parent.parts[1:])
+    units = [rel for rel in paths if Path(rel).suffix.lower() in _UNIT_SUFFIXES]
+    headers = collections.defaultdict(list)
+    for rel in paths:
+        if Path(rel).suffix.lower() in HEADER_SUFFIXES:
+            headers[Path(rel).stem].append(rel)
+    families = collections.defaultdict(set)
+    for rel in units:
+        families[Path(rel).stem].add(folder(rel))
+    out = collections.defaultdict(list)
+    for stem, found in headers.items():   # a header no unit is named after counts on its own (one move fixes both)
+        for rel in found:
+            if "unk" in Path(rel).parts and stem not in families:
+                out[rel].append((1, "misplaced_unit", f"{Path(rel).name} (in unk)"))
+    for rel in units:
+        here, stem, name = folder(rel), Path(rel).stem, Path(rel).name
+        own = headers.get(stem, [])
+        if "unk" in Path(rel).parts:
+            out[rel].append((1, "misplaced_unit", f"{name} (in unk)"))
+        elif len(own) == 1 and folder(own[0]) != here:
+            out[rel].append((1, "misplaced_unit", f"{name} (header in {folder(own[0])})"))
+        elif family := _family(stem, families):
+            if here not in families[family] and not any(here.startswith(f + "/") for f in families[family]):
+                out[rel].append((1, "misplaced_unit", f"{name} ({family} in {min(families[family])})"))
+    return out
+
+
+def _family(stem: str, families: Container[str]) -> str | None:
+    """The longest unit name that stem extends at a word boundary (Family_Part, FamilyPart), when it has two words
+    or more after a class prefix T."""
+    for cut in range(len(stem) - 1, 2, -1):
+        if not (stem[cut] == "_" or (stem[cut].isupper() and stem[cut - 1].islower())):
+            continue
+        family = stem[:cut]
+        if len(re.findall(r"[A-Z][a-z0-9]+", family[1:] if family.startswith("T") else family)) < 2:
+            return None
+        if family in families:
+            return family
+    return None
 
 
 _CLASS_BODY = re.compile(r"\b(typedef\s+)?(class|struct|union)\b\s*(?:([A-Za-z_]\w*)\s*)?(?:final\s*)?"
@@ -1364,6 +1438,193 @@ def local_decls(text: str, source: _Source) -> list[tuple[int, str]]:
     return sorted(found + block_decls(text, source, defined))
 
 
+# Functions kept as void *, static initializers, prototypes in more than one header. A function stored in a void *
+# field or variable loses its type: the call site casts it back to whatever it guesses. Which names are functions is
+# known only over the whole tree, so a file keeps its candidates and `void_functions` judges them.
+
+_QUALIFIED = r"((?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)"
+_VOID_FUNCTION = re.compile(r"\(\s*(?:const\s+)?void\s*\*\s*\)\s*&?\s*" + _QUALIFIED + r"\b(?!\s*(?:[(\[.]|->|::))")
+_FIELD_STORE = re.compile(r"(?:->|(?<![.\w])\.)\s*([A-Za-z_]\w*)\s*=(?!=)\s*&?\s*" + _QUALIFIED + r"\s*;")
+_VOID_VARIABLE = re.compile(r"\bvoid\s*\*\s*(?:const\s+)?[A-Za-z_]\w*\s*=\s*&?\s*" + _QUALIFIED + r"\s*[;,]")
+_VOID_TABLE = re.compile(r"\bvoid\s*\*\s*(?:const\s+)?\w+\s*(?:\[[^\]\n]*\]\s*)+=\s*\{")   # void_table, hand_vtable
+_STATIC_INIT = re.compile(r'__declspec\s*\(\s*section\s+"\.ctors"\s*\)')
+_FIELD_DECL = re.compile(r"\s*(?:(?:const|volatile|mutable)\s+)*(?:(?:struct|class|union|enum)\s+)?"
+                         r"([A-Za-z_][\w:]*)\s*([*&\s]*?)\s*(?:const\s+)?([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*"
+                         r"(?::\s*\w+\s*)?")
+_FUNCTION_POINTER = re.compile(r"\(\s*\*\s*(?:const\s+)?([A-Za-z_]\w*)\s*\)\s*\(")
+
+
+def _void_casts_skipped(text: str, source: _Source):
+    """(offset, finding text) -> whether other checks count a (void *) cast there: tables of void pointers
+    (void_table, hand_vtable), .ctors entries (static_init) and call arguments (void_arg, by line)."""
+    from .cxx import _matching
+    code = source.code
+    spans = [(m.end() - 1, _matching(code, m.end() - 1)) for m in _VOID_TABLE.finditer(code)]
+    spans += [(m.start(), code.find(";", m.end())) for m in _STATIC_INIT.finditer(text)]
+    inside = _inside(_outermost(spans))
+    args = set(void_args(source))
+    return lambda offset, found: inside(offset) or (source.line(offset), found) in args
+
+
+def void_function_candidates(text: str, source: _Source) -> list[tuple[str, str, str, int]]:
+    """(name, field or "", finding text, line) of each place a name may be a function kept as void *: a
+    `(void *)name` cast, `void *p = name;`, and `->field = name;` (judged against the fields declared void *)."""
+    if "void" not in text and "=" not in text:
+        return []
+    code, out = source.code, []
+    if "void" in text:
+        skipped = _void_casts_skipped(text, source)
+        for match in _VOID_FUNCTION.finditer(code):
+            if not skipped(match.start(), _normal(match[0])):
+                out.append((re.sub(r"\s+", "", match[1]), "", _normal(match[0]), source.line(match.start())))
+        for match in _VOID_VARIABLE.finditer(code):
+            if not skipped(match.start(), ""):
+                out.append((re.sub(r"\s+", "", match[1]), "", _normal(match[0].rstrip(";,")),
+                            source.line(match.start())))
+    for match in _FIELD_STORE.finditer(code):
+        out.append((re.sub(r"\s+", "", match[2]), match[1], _normal(match[0].rstrip(";")),
+                    source.line(match.start())))
+    return out
+
+
+def member_types(source: _Source) -> tuple[set[str], set[str]]:
+    """(fields declared void *, fields declared with any other type) of the classes in a file."""
+    from .cxx import _ACCESS, _matching
+    if not source.bodies:
+        return set(), set()
+    code, void, other = source.code, set(), set()
+    for offset, _, _ in source.bodies:
+        brace = code.find("{", offset)
+        for piece in re.split(r"[;{}]", code[brace + 1:_matching(code, brace)]):
+            piece = _ACCESS.sub("", piece)
+            pointer = _FUNCTION_POINTER.search(piece)
+            if pointer:
+                other.add(pointer[1])
+                continue
+            if "(" in piece or "=" in piece or "," in piece:
+                continue
+            found = _FIELD_DECL.fullmatch(piece)
+            if found and found[1] not in ("typedef", "return", "using", "friend"):
+                (void if found[1] == "void" and found[2].strip() == "*" else other).add(found[3])
+    return void, other
+
+
+def static_inits(text: str, source: _Source) -> list[tuple[int, str]]:
+    """static_init: (line, entry) of each pointer placed in .ctors by hand. The compiler writes a unit's static
+    initializer (__sinit_<unit>) and its .ctors entry from the file's global constructors and initialized data."""
+    code, out = source.code, []
+    for match in _STATIC_INIT.finditer(text):
+        if code[match.start():match.start() + 10] == "__declspec":   # not in a comment
+            end = code.find(";", match.end())
+            entry = code[match.end():end].split("=", 1)[-1]
+            out.append((source.line(match.start()), _normal(c_casts(entry).replace("(void *)", " "))))
+    return out
+
+
+def extern_c_defined(text: str, source: _Source) -> list[tuple[int, str]]:
+    """(line, name) of each free function a C++ source file defines under `extern "C"` (a member keeps C++ linkage
+    wherever it is defined); `extern_c_cxx` when the config has only mangled symbols by its name."""
+    out = []
+    for lead, head, body, _ in _extern_c_heads(text, source.code):
+        found = _declared(head) if body else None
+        if (found and found[1] and not re.search(r"::\s*~?" + found[0] + r"\s*\(", head)
+                and not re.match(r'extern\s*"C\+\+"', text[lead:lead + 16])):
+            out.append((source.line(lead), found[0]))
+    return out
+
+
+_STANDARD_HEADERS = {"assert.h", "ctype.h", "errno.h", "float.h", "limits.h", "locale.h", "math.h", "setjmp.h",
+                     "signal.h", "stdarg.h", "stddef.h", "stdint.h", "stdio.h", "stdlib.h", "string.h", "time.h",
+                     "wchar.h", "wctype.h", "inttypes.h", "stdbool.h", "iso646.h", "fenv.h", "complex.h", "tgmath.h"}
+
+
+def _param_types(code: str, span: tuple[int, int]) -> tuple[str, ...]:
+    """The parameter types of the list whose parentheses are at span, names, defaults and tags dropped."""
+    from .cxx import _NOT_A_NAME
+    inner = code[span[0] + 1:span[1]]
+    if inner.strip() in ("", "void"):
+        return ()
+    out = []
+    for piece in _declarators(inner):
+        equals = _top_level(piece, "=")
+        piece = piece[:equals[0]] if equals else piece
+        found = _declared(piece)
+        if found and not found[1] and found[0] not in _NOT_A_NAME:
+            at = piece.rfind(found[0])
+            piece = piece[:at] + piece[at + len(found[0]):]
+        piece = re.sub(r"\b(?:struct|class|union|enum)\s+", "", piece)
+        out.append(re.sub(r"\s*([*&,()\[\]])\s*", r"\1", " ".join(piece.split())))
+    return tuple(out)
+
+
+def free_prototypes(source: _Source) -> list[tuple[str, int, tuple[str, ...]]]:
+    """(name, line, parameter types) of each free function a header declares without defining: not a member, not
+    in a namespace, not static (each unit has its own), not a typedef or a macro invocation."""
+    code, out = source.code, []
+    for d in source.prototypes:
+        if d.in_class or d.scope or "::" in d.name or _MACRO_NAME.fullmatch(d.name):
+            continue
+        start = max(code.rfind(c, 0, d.parens[0]) for c in ";{}") + 1
+        head = _drop_attributes(code[start:d.parens[0]])
+        if re.search(r"\b(?:typedef|static|template|using|friend)\b", head) or "operator" in d.name:
+            continue
+        out.append((d.name, source.line(d.parens[0]), _param_types(code, d.parens)))
+    return out
+
+
+def _public(rel: str) -> bool:
+    """A library header others include (under an include directory), not one private to the library's sources."""
+    return "include" in Path(rel).parts[:-1]
+
+
+def repeated_prototypes(files: dict[str, list[tuple[str, int, tuple[str, ...]]]],
+                        library: dict[str, list[tuple[str, int, tuple[str, ...]]]],
+                        config: "Config | None") -> dict[str, list[tuple[int, str, str]]]:
+    """duplicate_decl by file: each copy of a free function's prototype after the one that stays, the copies being
+    those with the same parameter types or, when the config has one function by the name (no overloads), any.
+    The copy that stays is a library's own (a public library header), else the C library's (a header named like
+    one, which is never counted: each runtime has its own), else the one in the header named after the unit
+    defining the function, else one in the defining unit's component (a public header before a private one, then
+    the nearest folder), else the first by path. Files are the counted headers; library holds the public library
+    headers' prototypes."""
+    places = collections.defaultdict(list)   # name -> [(path, line, types, counted)]
+    for rel, found in [*files.items(), *((rel, found) for rel, found in library.items() if _public(rel))]:
+        for name, line, types in found:
+            places[name].append((rel, line, types, rel in files))
+    out = collections.defaultdict(list)
+    for name, copies in places.items():
+        if len(copies) < 2 or not any(counted for *_, counted in copies):
+            continue
+        symbols, units = config.functions(name) if config else ((), ())
+        stems = {Path(unit).stem for unit in units}
+        homes = [Path(unit).parent.parts for unit in units]
+
+        def rank(copy):
+            rel, line, _, counted = copy
+            folder = Path(rel).parent.parts[1:]   # under src/ or include/, as units are named
+            near = max((len(list(itertools.takewhile(lambda pair: pair[0] == pair[1], zip(folder, home))))
+                        for home in homes), default=0)
+            return (counted, Path(rel).name not in _STANDARD_HEADERS, Path(rel).stem not in stems,
+                    near == 0, not rel.startswith("include/"), -near, rel, line)
+
+        sets = [sorted(copies, key=rank)] if len(symbols) == 1 else \
+            [sorted(group, key=rank) for group in _by_types(copies).values()]
+        for group in sets:
+            home = group[0]
+            for rel, line, _, counted in group[1:]:
+                if counted and Path(rel).name not in _STANDARD_HEADERS:
+                    where = "again in this header" if rel == home[0] else f"also in {Path(home[0]).name}"
+                    out[rel].append((line, "duplicate_decl", f"{name} ({where})"))
+    return out
+
+
+def _by_types(copies: list) -> dict[tuple[str, ...], list]:
+    groups = collections.defaultdict(list)
+    for copy in copies:
+        groups[copy[2]].append(copy)
+    return groups
+
+
 def duplicates(bodies: dict[str, dict[str, int]]) -> dict[str, list[tuple[int, str]]]:
     """Classes with a body in more than one file (`bodies`: path -> class -> line): every copy after the first, by
     the file holding it, a header's copy counting as the first. A name declared only in .c files is left out, since
@@ -1629,14 +1890,18 @@ PARSED = {
     "cast_macro": ((), lambda rel, text, source, image: cast_macros(source) if "define" in text else []),
     "static_this": ((), lambda rel, text, source, image: static_this_calls(source) if "this" in text and "::" in text
                     else []),
+    "static_init": ((), lambda rel, text, source, image: static_inits(text, source) if ".ctors" in text else []),
 }
 # judged over every file at once: copies of a class (`duplicates`), a header's extern "C" on a function a C++ unit
 # defines (`extern_c_functions` against the config), parameter names (`param_names`) and members that belong to
 # another class (`misowned.misowned_members`, against the config) and structs only reached by casts
-# (`overlay_types`), and pointers cast to a class unrelated to their declared one (cross_cast, `var_casts`). A header
-# named after an address (address_unit) counts only when no unit has its name, since one rename fixes both.
+# (`overlay_types`), pointers cast to a class unrelated to their declared one (cross_cast, `var_casts`), units in
+# the wrong folder (`misplaced_units`), functions kept as void * (`void_functions`), prototypes in more than one
+# header (`repeated_prototypes`, against the config) and C++ functions defined under extern "C" (`extern_c_defined`
+# against the config). A header named after an address (address_unit) counts only when no unit has its name, since
+# one rename fixes both.
 TREE_CHECKS = {"duplicate_class", "header_extern_c", "param_name_split", "address_unit", "misowned_member",
-               "overlay_type", "cross_cast"}
+               "misplaced_unit", "overlay_type", "cross_cast", "void_function", "duplicate_decl", "extern_c_cxx"}
 
 
 def _parsed(pattern: Pattern) -> bool:
@@ -1787,6 +2052,11 @@ class _Scan:
     signatures: list = field(default_factory=list)    # see signatures()
     overlays: list = field(default_factory=list)      # see plain_structs()
     blobs: dict = field(default_factory=dict)         # struct of byte arrays declared here -> its size
+    void_uses: list = field(default_factory=list)     # see void_function_candidates()
+    void_fields: set = field(default_factory=set)     # fields declared void * (member_types())
+    typed_fields: set = field(default_factory=set)    # fields declared with another type
+    prototypes: list = field(default_factory=list)    # a header's free_prototypes()
+    c_definitions: list = field(default_factory=list)   # a C++ source's extern_c_defined()
 
 
 def _scan(rel: str, text: str, catalog: list[Pattern], image: tuple[int, int] | None, keep: bool = False) -> _Scan:
@@ -1801,9 +2071,16 @@ def _scan(rel: str, text: str, catalog: list[Pattern], image: tuple[int, int] | 
     facts = class_facts(rel, source)
     if "cross_cast" in tree:
         facts.var_casts = var_casts(source)
-    return _Scan(collections.Counter(key for _, key, _ in found), bodies, facts,
-                 found if keep else None, c_functions, signatures(source) if "param_name_split" in tree else [],
-                 *plain_structs(source))
+    scan = _Scan(collections.Counter(key for _, key, _ in found), bodies, facts, found if keep else None, c_functions,
+                 signatures(source) if tree & {"param_name_split", "void_function"} else [], *plain_structs(source))
+    if "void_function" in tree:
+        scan.void_uses = void_function_candidates(text, source)
+        scan.void_fields, scan.typed_fields = member_types(source)
+    if "duplicate_decl" in tree and header:
+        scan.prototypes = free_prototypes(source)
+    if "extern_c_cxx" in tree and Path(rel).suffix.lower() in CPP_SUFFIXES and "extern" in text:
+        scan.c_definitions = extern_c_defined(text, source)
+    return scan
 
 
 def _checks(project: Project | None, repo: str | None) -> tuple[list[Pattern], set[str], list[str]]:
@@ -1922,6 +2199,25 @@ def overlay_types(texts: dict[str, str], scans: dict[str, _Scan]) -> dict[str, l
     return {rel: found for rel, found in out.items() if found}
 
 
+def void_functions(scans: dict[str, _Scan], library: dict[str, tuple[list, list]],
+                   classes: ClassMap) -> dict[str, list[tuple[int, str, str]]]:
+    """void_function by file: a function's name cast to void *, put in a void * variable, or stored in a field that
+    every class declaring it declares void *. A name is a function when some file declares or defines one by it
+    and no class has it (a constructor's name is its class's)."""
+    functions = {name.rsplit("::", 1)[-1] for sigs in [*(scan.signatures for scan in scans.values()),
+                                                      *(sigs for sigs, _ in library.values())]
+                 for _, name, _ in sigs}
+    functions -= set(classes.bases) | set(classes.aliases)
+    void = set().union(*(scan.void_fields for scan in scans.values()))
+    void -= set().union(*(scan.typed_fields for scan in scans.values()))
+    out = collections.defaultdict(list)
+    for rel, scan in scans.items():
+        for name, member, text, line in scan.void_uses:
+            if name.rsplit("::", 1)[-1] in functions and (not member or member in void):
+                out[rel].append((line, "void_function", text))
+    return out
+
+
 def text_relations(texts: dict[str, str], config: "Config | None", scans: dict[str, _Scan],
                    tree: set[str]) -> dict[str, list[tuple[int, str, str]]]:
     """Cross-file findings read again from the revision's texts, for the files in scans: members that belong to
@@ -1936,13 +2232,14 @@ def text_relations(texts: dict[str, str], config: "Config | None", scans: dict[s
 
 
 def _relations(scans: dict[str, _Scan], tree: set[str], owned: list[str], config: "Config | None" = None,
-               library: dict[str, list] | None = None, image: tuple[int, int] | None = None,
+               library: dict[str, tuple[list, list]] | None = None, image: tuple[int, int] | None = None,
                members: dict[str, list[tuple[int, str, str]]] | None = None) -> dict[str, list[tuple[int, str, str]]]:
     """Findings that depend on more than one file, by the file holding them: copies of a class declared in more than
     one file, a header's extern "C" on functions a C++ unit defines, placeholder parameters named on the other side
-    (library: signatures() of files read only to pair them), headers named after an address of the image that no
-    unit shares a name with, the findings read again from the texts (members: `text_relations()`) and members in
-    the wrong class (ownership)."""
+    (library: `_library_facts()` of files read only to pair them), prototypes in more than one header, functions
+    kept as void *, units in the wrong folder, headers named after an address of the image that no unit shares a
+    name with, C++ functions defined under extern "C", the findings read again from the texts (members:
+    `text_relations()`) and members in the wrong class (ownership)."""
     out: dict[str, list[tuple[int, str, str]]] = collections.defaultdict(list)
     if "duplicate_class" in tree:
         for rel, copies in duplicates({rel: scan.bodies for rel, scan in scans.items() if scan.bodies}).items():
@@ -1951,8 +2248,16 @@ def _relations(scans: dict[str, _Scan], tree: set[str], owned: list[str], config
         out[rel] += found
     if "param_name_split" in tree:
         files = [*sorted((rel, scan.signatures) for rel, scan in scans.items()),
-                 *sorted((rel, sigs) for rel, sigs in (library or {}).items() if rel not in scans)]
+                 *sorted((rel, sigs) for rel, (sigs, _) in (library or {}).items() if rel not in scans)]
         for rel, found in param_names(files, scans).items():
+            out[rel] += found
+    if "duplicate_decl" in tree:
+        protos = {rel: found for rel, (_, found) in (library or {}).items() if found and rel not in scans}
+        for rel, found in repeated_prototypes({rel: scan.prototypes for rel, scan in scans.items() if scan.prototypes},
+                                              protos, config).items():
+            out[rel] += found
+    if "misplaced_unit" in tree:
+        for rel, found in misplaced_units(scans).items():
             out[rel] += found
     if "address_unit" in tree and image:
         units = {Path(rel).stem for rel in scans if Path(rel).suffix.lower() not in HEADER_SUFFIXES}
@@ -1961,8 +2266,11 @@ def _relations(scans: dict[str, _Scan], tree: set[str], owned: list[str], config
                 found = [(line, "address_unit", name) for line, name in address_unit(rel, image)]
                 if found:
                     out[rel] += found
-    if owned or "cross_cast" in tree:
+    if owned or tree & {"cross_cast", "void_function"}:
         classes = ClassMap(scan.classes for scan in scans.values())
+        if "void_function" in tree:
+            for rel, found in void_functions(scans, library or {}, classes).items():
+                out[rel] += found
         for rel, scan in scans.items():
             found = [f for f in ownership(scan.classes, classes) if f[1] in owned] if owned else []
             if "cross_cast" in tree:
@@ -1973,6 +2281,12 @@ def _relations(scans: dict[str, _Scan], tree: set[str], owned: list[str], config
         for rel, scan in scans.items():
             found = [(line, "header_extern_c", f'extern "C" {name}') for line, name in scan.c_functions
                      if config.cxx_linkage(name)]
+            if found:
+                out[rel] += found
+    if config is not None and "extern_c_cxx" in tree:
+        for rel, scan in scans.items():
+            found = [(line, "extern_c_cxx", f'extern "C" {name}') for line, name in scan.c_definitions
+                     if config.mangled_only(name)]
             if found:
                 out[rel] += found
     return dict(out)
@@ -2009,6 +2323,9 @@ def middleware(configure: str) -> tuple[int, int] | None:
     return (int(start[1], 16), int(end[1], 16)) if start and end else None
 
 
+_FREE_SYMBOL = re.compile(r"([A-Za-z_]\w*?)__F\w*")   # CodeWarrior's free function: name__F<parameters>
+
+
 @dataclass
 class Config:
     linkage: dict[str, set[str]]                                   # function name -> the units defining it
@@ -2019,6 +2336,7 @@ class Config:
     c_defined: dict[str, set[str]] = field(default_factory=dict)   # unit -> its extern "C" definitions (read lazily)
     sources: list[str] | None = None                               # the C++ source files of the tree (read lazily)
     library: list[str] = field(default_factory=list)               # roots of library sources (quality.library)
+    free: dict[str, set[str]] | None = None                        # free function name -> its symbols (read lazily)
 
     def c_definitions(self, unit: str) -> set[str]:
         """The functions the unit's source (the C++ file under a library root whose path ends with the unit's name)
@@ -2035,6 +2353,21 @@ class Config:
             texts = _read(self.root, self.revision, rels)
             self.c_defined[unit] = set().union(*(extern_c_definitions(text) for text in texts.values()))
         return self.c_defined[unit]
+
+    def functions(self, name: str) -> tuple[set[str], set[str]]:
+        """(symbols, units) of the free functions named `name`: its C symbol and its C++ ones (name__F...)."""
+        if self.free is None:
+            self.free = collections.defaultdict(set)
+            for symbol in self.linkage:
+                mangled = _FREE_SYMBOL.fullmatch(symbol)
+                if mangled or not re.search(r"__\d|[^\w]", symbol):
+                    self.free[mangled[1] if mangled else symbol].add(symbol)
+        symbols = self.free.get(name, set())
+        return symbols, set().union(*(self.linkage[s] for s in symbols)) if symbols else set()
+
+    def mangled_only(self, name: str) -> bool:
+        """True when symbols.txt has C++ functions named `name` (name__F...) and no C one."""
+        return name not in self.linkage and bool(self.functions(name)[0])
 
     def cxx_linkage(self, name: str) -> bool:
         """True when a C++ unit, and no C unit, defines the function with C++ linkage. A middleware unit is never
@@ -2120,7 +2453,7 @@ def read_config(root: Path, revision: str | None, dirs: list[str]) -> Config:
 
 def _config(project: Project, repo: str, revision: str | None, tree: set[str]) -> Config | None:
     """The config at a revision, when a check reads it."""
-    if not tree & {"header_extern_c", "misowned_member"}:
+    if not tree & {"header_extern_c", "misowned_member", "duplicate_decl", "extern_c_cxx"}:
         return None
     config = read_config(project.root(repo), revision, _config_dirs(project, repo))
     config.library = _library_roots(project, repo)
@@ -2156,8 +2489,21 @@ def _library(root: Path, revision: str | None, roots: list[str]) -> dict[str, st
     return dict(_revision_files(root, revision, roots, []) if revision else _tree_files(root, roots, []))
 
 
-def _signatures(texts: dict[str, str]) -> dict[str, list]:
-    return {rel: signatures(_Source(text)) for rel, text in texts.items()}
+# What the cross-file checks read from a file outside the count: its signatures (param_name_split, void_function)
+# and, for a public header under a library root, its prototypes (duplicate_decl).
+_LIBRARY_CHECKS = {"param_name_split", "void_function", "duplicate_decl"}
+
+
+def _library_facts(texts: dict[str, str], tree: set[str], roots: list[str]) -> dict[str, tuple[list, list]]:
+    """(signatures(), free_prototypes() of a public library header) of the files read only for context."""
+    out = {}
+    for rel, text in texts.items():
+        source = _Source(text)
+        header = Path(rel).suffix.lower() in HEADER_SUFFIXES and _public(rel) and \
+            any(rel.startswith(root.rstrip("/") + "/") for root in roots)
+        out[rel] = (signatures(source) if tree & {"param_name_split", "void_function"} else [],
+                    free_prototypes(source) if header and "duplicate_decl" in tree else [])
+    return out
 
 
 def describe(key: str, catalog: Iterable[Pattern] = ()) -> dict[str, str]:
@@ -2184,9 +2530,9 @@ def audit(project: Project, repo: str, paths: list[str] | None = None, revision:
     scans = {rel: _scan(rel, text, catalog, image) for rel, text in texts.items()}
     config = _config(project, repo, revision, tree)
     other = _library(root, revision, _context_roots(project, repo, paths)) \
-        if tree & {"param_name_split", "misowned_member", "overlay_type"} else {}
+        if tree & (_LIBRARY_CHECKS | {"misowned_member", "overlay_type"}) else {}
     other = {rel: text for rel, text in other.items() if rel not in texts}
-    library = _signatures(other) if "param_name_split" in tree else None
+    library = _library_facts(other, tree, _library_roots(project, repo)) if tree & _LIBRARY_CHECKS else None
     members = text_relations(texts | other, config, scans, tree)
     related = _relations(scans, tree, owned, config, library, image, members)
     totals = _totals(scans, related)
@@ -2308,16 +2654,17 @@ def compare(project: Project, repo: str, before: str, after: str | None = None,
     head_library = base_library = head_members = base_members = None
     head_other: dict[str, str] = {}
     base_other: dict[str, str] = {}
-    if tree & {"param_name_split", "misowned_member", "overlay_type"}:
+    if tree & (_LIBRARY_CHECKS | {"misowned_member", "overlay_type"}):
         library_roots = _context_roots(project, repo, paths)
         head_other = {rel: text for rel, text in _library(root, after, library_roots).items() if rel not in head_texts}
         moved = set(_diff(root, before, after, library_roots, [])) - set(head_texts) - changed if library_roots else set()
         moved_texts = _library(root, before, sorted(moved))
         base_other = {rel: text for rel, text in head_other.items() if rel not in moved} | moved_texts
-    if "param_name_split" in tree:
-        head_library = _signatures(head_other)
-        base_library = {rel: sigs for rel, sigs in head_library.items() if rel not in moved} | \
-            _signatures(moved_texts)
+    if tree & _LIBRARY_CHECKS:
+        own_roots = _library_roots(project, repo)
+        head_library = _library_facts(head_other, tree, own_roots)
+        base_library = {rel: facts for rel, facts in head_library.items() if rel not in moved} | \
+            _library_facts(moved_texts, tree, own_roots)
     if tree & {"misowned_member", "overlay_type"}:
         # a member's class is judged against each side's own config, since a rename changes symbols.txt and the
         # source together
