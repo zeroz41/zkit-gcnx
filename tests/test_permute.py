@@ -380,6 +380,44 @@ int main() { Plain p; p.a = 1; p.b = 0; return chosen(&p) == 11 ? 0 : 1; }
         parsed = subprocess.run(['cc', '-x', 'c', '-fsyntax-only', '-'], input=reduced, text=True, capture_output=True)
         self.assertEqual(parsed.returncode, 0, parsed.stderr)
 
+    @unittest.skipUnless(shutil.which("cpp"), "needs a host cpp")
+    def test_project_types_h_typedefs_survive_and_layout_assertions_leave_the_parser(self):
+        # pso-decomp's PppFraming.c: types.h gives uaddr/saddr and LAYOUT_ASSERT, which the built-in prelude lacked.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'include' / 'net').mkdir(parents=True)
+            (root / 'include' / 'types.h').write_text(
+                '#ifndef TYPES_H\n#define TYPES_H\ntypedef unsigned long u32;\ntypedef signed long s32;\n'
+                'typedef u32 uaddr;\ntypedef s32 saddr;\n'
+                '#ifndef NULL\n#ifdef __cplusplus\n#define NULL 0\n#else\n#define NULL ((void*)0)\n#endif\n#endif\n'
+                '#define LAYOUT_ASSERT(name, cond) typedef char name[(cond) ? 1 : -1]\n#endif\n')
+            (root / 'include' / 'net' / 'Ref.h').write_text(
+                '#include "types.h"\ntypedef struct Ref { uaddr value; saddr delta; } Ref;\n'
+                'LAYOUT_ASSERT(Ref_size, sizeof(Ref) == 8);\n'
+                '#define REF_OFFSET(member, value) \\\n    LAYOUT_ASSERT(Ref_##member, offsetof(Ref, member) == value)\n'
+                'REF_OFFSET(delta, 4);\ntypedef char Ref_value_check[(sizeof(uaddr) == 4) ? 1 : -1];\n')
+            reduced = reduce('#include "net/Ref.h"\n#include "types.h"\n'
+                             'uaddr ref_value(Ref *ref) { LAYOUT_ASSERT(local, 1); return ref->value + ref->delta; }\n'
+                             'Ref *no_ref(void) { return NULL; }\n',
+                             [root / 'include'])
+        self.assertIn('typedef u32 uaddr;', reduced)
+        self.assertIn('typedef s32 saddr;', reduced)
+        self.assertLess(reduced.index('typedef u32 uaddr;'), reduced.index('uaddr value;'))
+        # The definitions stay whole; their uses (no offsetof here: <stddef.h> is absent) do not reach the parser.
+        self.assertIn('#define LAYOUT_ASSERT(name, cond)', reduced)
+        self.assertIn('    LAYOUT_ASSERT(Ref_##member, offsetof(Ref, member) == value)', reduced)
+        self.assertNotIn('LAYOUT_ASSERT(Ref_size', reduced)
+        self.assertNotIn('REF_OFFSET(delta', reduced)
+        self.assertNotIn('LAYOUT_ASSERT(local', reduced)
+        self.assertNotIn('Ref_value_check', reduced)
+        self.assertIsNone(permute.parse_problem(reduced))
+        expanded = subprocess.run(['cpp', '-P', '-nostdinc', '-'], input=reduced, text=True, capture_output=True)
+        self.assertNotIn('(void*)0', expanded.stdout.replace(' ', ''))
+
+    def test_without_a_project_types_h_the_builtin_prelude_stays(self):
+        reduced = reduce('#include "types.h"\nu32 f(void) { return 0; }\n')
+        self.assertTrue(reduced.startswith(permute.TYPES_PRELUDE))
+
     def test_forward_class_declarations_parse(self):
         reduced = reduce('#include "types.h"\nclass TObject;\ns32 f(TObject *o) { return o != 0; }\n')
         self.assertIn('struct TObject;', reduced)

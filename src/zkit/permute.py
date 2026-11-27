@@ -110,7 +110,7 @@ def reduce_to_c(text: str, folders: list[Path]) -> str:
     uses_types = any(TYPES_INCLUDE.search(body) for body in [text] + [path.read_text(errors="replace") for path in headers])
     text = TYPES_INCLUDE.sub("", inlined)
     if uses_types:
-        text = TYPES_PRELUDE + text
+        text = types_prelude(folders, seen) + text
     # Remove the matching linkage braces, never the last function's brace. Seeds may contain several linkage
     # blocks, a single-declaration linkage specifier, or a trailing pragma after the final block.
     tokens = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S)
@@ -148,7 +148,61 @@ def reduce_to_c(text: str, folders: list[Path]) -> str:
     # The target compiler already checked layout assertions, and host C's pointer and long sizes can differ, so
     # they must not gate the parser; the permuter's preprocessor has no system include path either.
     text = re.sub(r"^\s*#include\s*<stddef.h>\s*$", "", text, flags=re.M)
-    return re.sub(r"^\s*typedef char \w+_offset\[[^;]+;", "", text, flags=re.M)
+    return drop_static_assertions(text)
+
+
+def types_prelude(folders: list[Path], seen: set) -> str:
+    """The project's own types.h (the first in the unit's include folders, its includes inlined), so every typedef
+    and macro it gives the compiler (address-sized integers, layout checks) reaches the parser too; the built-in
+    console types when the project has none. NULL is 0 first: C++ units do not take `(void *)0` for a pointer."""
+    path = next((folder / "types.h" for folder in folders if (folder / "types.h").is_file()), None)
+    if path is None:
+        return TYPES_PRELUDE
+    body = TYPES_INCLUDE.sub("", path.read_text(errors="replace"))
+    return "#ifndef NULL\n#define NULL 0\n#endif\n" + inline_project_includes(body, folders, seen).rstrip() + "\n"
+
+
+STATIC_ASSERT_BODY = re.compile(r"\s*(?:typedef\s+char\s+\w+\s*\[.*\?\s*1\s*:\s*-\s*1\s*\]"
+                                r"|(?:_Static_assert|static_assert|__static_assert|STATIC_ASSERT)\s*\(.*\))\s*;?\s*$")
+
+
+def drop_static_assertions(text: str) -> str:
+    """Remove compile-time assertions from the parser's view: the target compiler already checked them, they emit
+    no code, and their conditions use what host C or pycparser may not have (offsetof without <stddef.h>, console
+    sizes). That covers `typedef char name[(cond) ? 1 : -1];` written out and every use of a function-like macro
+    that expands to one (`LAYOUT_ASSERT(name, cond);`), including macros built on such a macro; the definitions
+    stay, so nothing the code names goes missing."""
+    defines = dict(re.findall(r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)\([^)\n]*\)((?:[^\n]*\\\n)*[^\n]*)", text))
+    asserting: set[str] = set()
+    while True:
+        found = {name for name, body in defines.items() if name not in asserting and (
+            STATIC_ASSERT_BODY.fullmatch(body.replace("\\\n", " ")) or any(
+                re.fullmatch(rf"\s*{re.escape(other)}\s*\(.*\)\s*;?\s*", body.replace("\\\n", " "), re.S)
+                for other in asserting))}
+        if not found:
+            break
+        asserting |= found
+    tokens = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S)
+    masked = tokens.sub(lambda m: " " * len(m[0]), text)
+    cuts = [(m.start(), m.end()) for m in re.finditer(
+        r"(?m)^[ \t]*typedef[ \t]+char[ \t]+\w+\s*\[[^;]*\?\s*1\s*:\s*-\s*1\s*\]\s*;|"
+        r"^[ \t]*typedef char \w+_offset\[[^;]+;", masked)]
+    if asserting:
+        directives = [m.span() for m in re.finditer(r"(?m)^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", masked)]
+        for match in re.finditer(r"\b(" + "|".join(map(re.escape, sorted(asserting))) + r")\s*\(", masked):
+            if any(start <= match.start() < end for start, end in directives):
+                continue   # a definition (continuation lines included) or another directive stays whole
+            depth, cursor = 1, match.end()
+            while cursor < len(masked) and depth:
+                depth += (masked[cursor] == "(") - (masked[cursor] == ")")
+                cursor += 1
+            if depth:
+                continue
+            tail = re.match(r"\s*;", masked[cursor:])
+            cuts.append((match.start(), cursor + (tail.end() if tail else 0)))
+    for start, end in sorted(set(cuts), reverse=True):
+        text = text[:start] + text[end:]
+    return text
 
 
 def preserve_default_arguments(text: str) -> str:
