@@ -93,6 +93,24 @@ class ObjectTests(unittest.TestCase):
         self.assertEqual(objects.unit_holding(project, "t", {"unit": "game/misc/Other", "name": "x"})["name"],
                          "game/misc/Other")
 
+    def test_saved_objects_are_kept_per_worktree(self):
+        class _Project:
+            config = {"id": "objects-test"}
+
+            def __init__(self, tree):
+                self.tree = tree
+
+            def target(self, name):
+                return {"repository": "decomp"}
+
+            def worktree(self, repo):
+                return self.tree
+
+        main, one, two = (objects._store(_Project(t), "t") for t in (None, str(self.root / "a"), str(self.root / "b")))
+        self.assertEqual(main.name, "t")
+        self.assertEqual(len({main, one, two}), 3)
+        self.assertEqual(one, objects._store(_Project(str(self.root / "a")), "t"))
+
     def test_tree_delta_lists_gains_and_losses(self):
         from zkit.candidate import _tree_delta
         for machine, triple in TARGETS.items():

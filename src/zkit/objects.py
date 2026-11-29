@@ -10,6 +10,7 @@ objdiff remains the authority for match percentages; these are fast exact checks
 from __future__ import annotations
 
 import bisect
+import hashlib
 import json
 import os
 import re
@@ -557,8 +558,15 @@ def identical(before: Path, after: Path, rename: dict[str, str] | None = None) -
 
 
 def _store(project: Project, target: str) -> Path:
+    """Saved objects of the target, kept apart per git worktree so two trees never share a label."""
     from .activity import state_dir
-    return state_dir(project) / "objects" / target
+    folder = state_dir(project) / "objects" / target
+    tree = project.worktree(project.target(target)["repository"])
+    if tree:
+        path = Path(tree).resolve()
+        key = hashlib.sha1(str(path).encode()).hexdigest()[:8]
+        folder = folder / "worktrees" / f"{re.sub(r'[^\w.-]', '_', path.name)}-{key}"
+    return folder
 
 
 def save(project: Project, target: str, label: str = "saved") -> dict[str, Any]:
