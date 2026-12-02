@@ -971,6 +971,24 @@ class QualityTests(unittest.TestCase):
             self.assertEqual((row["before"], row["after"], row["removed"], row["added"]), (1, 0, 1, 0))
             self.assertEqual(delta["new"], [])
 
+    def test_an_overload_in_a_library_folder_is_judged_by_its_own_body(self):
+        """Overloads are judged by the body in the function's own unit, which for a library's unit (splits.txt names
+        it relative to `<root>/<library>/src/`) is a file under that folder, not `src/<unit>`."""
+        files = {
+            "include/widget.h": "class TSound {\npublic:\n    int volume;\n};\nextern TSound g_sound;\n"
+                                "class TWidget {\npublic:\n    int width;\n    void set(int w);\n    void set(float v);\n};\n",
+            "middleware/snd/src/audio.cpp": '#include "widget.h"\nTSound g_sound;\n\n'
+                                            "void TWidget::set(float v) {\n    g_sound.volume = (int)v;\n}\n",
+            "src/TWidget.cpp": '#include "widget.h"\nvoid TWidget::set(int w) {\n    width = w;\n}\n',
+        }
+        splits = ("TWidget.cpp:\n\t.text       start:0x80003100 end:0x80003200\n\n"
+                  "audio.cpp:\n\t.text       start:0x80003300 end:0x80003400\n")
+        symbols = ("set__7TWidgetFi = .text:0x80003100; // type:function size:0x10\n"
+                   "set__7TWidgetFf = .text:0x80003300; // type:function size:0x10\n")
+        members = quality.misowned_members(files, [(symbols, splits)], files)
+        self.assertEqual(list(members), ["middleware/snd/src/audio.cpp"])
+        self.assertEqual([line for line, _, _ in members["middleware/snd/src/audio.cpp"]], [4])
+
     def test_a_scoped_count_still_reads_classes_outside_its_paths(self):
         """Limiting the count to one folder keeps the rest of the tree as context: a packet struct only forward-declared in
         the counted folder, whose member is defined there and writes its base's fields, is not misowned."""

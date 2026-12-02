@@ -1760,6 +1760,12 @@ def _closure(start: str, graph) -> set[str]:
     return seen
 
 
+def _unit_source(path: str, unit: str) -> bool:
+    """Whether a source file is a unit's: `src/<unit>`, or a library's `<root>/<library>/src/<unit>` (the SDK's and
+    middleware's layout, whose units splits.txt names relative to the library's src/)."""
+    return path == "src/" + unit or path.endswith("/src/" + unit)
+
+
 def _named_after(cls: str, unit: str | None) -> bool:
     name = (unit or "").rsplit("/", 1)[-1]
     return name.startswith(cls + "_") or name == cls + ".cpp"
@@ -1878,7 +1884,7 @@ def _misowned(rows: list[dict], bases: dict[str, set[str]], symbols_text: str,
             continue
         q = f"{cls}::{base}"
         if len(every.get(q, ())) > 1:   # overloads: judge the body in the function's own unit (kept for later lookups)
-            own = [r for r in every[q] if r["file"] == "src/" + unit]
+            own = [r for r in every[q] if _unit_source(r["file"], unit)]
             if own:
                 body[q] = own[-1]
         r = body.get(q)
