@@ -173,14 +173,15 @@ def _backend(project: Project, target: str, root: Path, source: Path) -> list[st
 
 
 def _compile(project: Project, target: str, unit: dict, text: str, work: Path,
-             includes: list[Path] | None = None) -> tuple[Path | None, str, str]:
-    """Compile `text` in `work` with the unit's exact command, `includes` searched before the tree's headers:
-    (the object or None, the command, its messages)."""
+             includes: list[Path] | None = None, name: str | None = None) -> tuple[Path | None, str, str]:
+    """Compile `text` in `work` with the unit's exact command, `includes` searched before the tree's headers, staged
+    as the unit's file (or as `name`: a fold compiles under the folded unit's file name): (the object or None, the
+    command, its messages)."""
     from . import build
     argv, workdir, source_arg = compile_command(project, target, unit)
     root = project.root(project.target(target)["repository"])
     source_path = root / ((unit.get("metadata") or {}).get("source_path") or _planned_source(project, target, unit))
-    staged = work / source_path.name   # same basename: static initializer names embed it
+    staged = work / (name or source_path.name)   # same basename: static initializer names embed it
     staged.parent.mkdir(parents=True, exist_ok=True)
     named = _original_name(project, target, root, source_path)   # the build's `source_root`: as its copy reads
     staged.write_bytes(build.stage(text.encode("utf-8"), named) if named else text.encode("utf-8"))

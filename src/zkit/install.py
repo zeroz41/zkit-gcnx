@@ -14,8 +14,8 @@ from pathlib import Path
 from .project import Project
 
 COMMAND = "zkit"
-SKILLS = ["zkit-resume", "zkit-recover-function", "zkit-clean-source", "zkit-port-system", "zkit-start-project",
-          "zkit-finish"]
+SKILLS = ["zkit-resume", "zkit-recover-function", "zkit-fold-units", "zkit-clean-source", "zkit-port-system",
+          "zkit-start-project", "zkit-finish"]
 
 
 AGENTS = ["zkit-worker"]

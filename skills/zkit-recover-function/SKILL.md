@@ -36,7 +36,8 @@ The rules are `zkit contract decomp`; this is the loop. objdiff's report decides
    SHA-1; Switch: every compiled section placed into the module, its segment hashes checked) and marks the units
    it proves. `zkit unit --blocked` lists exact units that don't, with the link's reasons or the cross-unit data
    holding them. A link catches what a per-function match cannot: a `__FILE__` string that differs, a function
-   the object defines outside its unit.
+   the object defines outside its unit. Units that are one file cut in two link only once folded: use
+   `zkit-fold-units`.
 8. **Report the truth.** `zkit progress --since session` gives the session's real delta by address. Report
    matched, placed, named and linked separately; a byte match alone does not finish a class.
 

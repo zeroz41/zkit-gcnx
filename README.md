@@ -110,6 +110,7 @@ Clean up the decomp source in large proven steps. Use zkit-clean-source. Finish 
 | `zkit misses --import DIR...` | keep candidates left as files by earlier work |
 | `zkit twins [addr...] [--unit U] [--min 0.85]` | unmatched functions whose code has the shape of a matched one (immediates, branch and address targets masked; registers too for similarity): the matched one's source is a template; `--families` groups unmatched functions of one shape |
 | `zkit probe <unit> test.cpp` | compile an experiment with the unit's exact command and read its code |
+| `zkit fold plan` / `check` / `apply` | units the original shows are one file: grouped with the evidence, merged and compiled outside the tree, then applied in one rebuild that keeps only what verifies (see the zkit-fold-units skill) |
 | `zkit compiled 0x80012345` | your built function against the original |
 | `zkit progress` | how much is matched and linked |
 | `zkit report --readme` | the browsable progress pages (a table by unit and function, and a treemap of every function and data section), and the progress table between your README's `<!-- progress -->` markers |

@@ -116,6 +116,19 @@ nobody's, and a unit's data starts on a word only where the compiler aligns ever
 split against the same evidence: folds (two units holding one unit's data), splits (one unit holding two copies of
 one literal) and data claims (data in no unit that one unit's code alone uses).
 
+`fold.py` turns that check into folds a project can apply. `fold plan` joins adjacent units by the check's data
+pairs and by class contiguity: a function or datum one unit's code alone references, where the two units share a
+class, a file-local scope or placeholder names. A file's code is contiguous, so every unit between two parts joins
+the group too. The same evidence also says two files: a literal copied in both, two static initializers, a
+CodeWarrior part that ends with its own `__sinit`, a vtable followed by another part's data, or another unit's data
+inside the union. Each such pair is cut at the group's weakest link. `fold check` merges each group's sources
+verbatim, dropping only what an earlier part already defines. It writes them in reverse under deferred inlining,
+drops the private prototypes the merge makes conflict, and compiles the result with each distinct command of the
+parts under the folded unit's name. Every function of every part must stay identical. `fold apply` writes the
+splits, the project's unit lists and per-unit settings, and rebuilds once under the build lock. A fold the build
+names is set aside, and so is a fold that lost an exact function, matched data or a whole unit; the tree is then
+rebuilt without them.
+
 A data object's size is its own: discovery ends a jump table at its last case, a literal string (used by its
 address, never loaded) at its NUL, and a small-data object code only loads and stores whole at one width at that
 width, leaving the zero padding before an aligned next object to the gap; nothing shrinks past an address the code

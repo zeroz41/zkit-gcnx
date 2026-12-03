@@ -21,5 +21,5 @@ description: Start or resume a session on a decomp (GameCube or Switch) or a nat
 6. **Use the tools, not greps.** `zkit lookup|names|refs|xrefs|asm|data|decompile|unit|compiled` answer what
    grepping symbols, splits, sources or binaries would, with several addresses per call.
 
-Then use `zkit-recover-function`, `zkit-clean-source`, `zkit-port-system` or `zkit-start-project`, and finish
-with `zkit-finish`.
+Then use `zkit-recover-function`, `zkit-fold-units`, `zkit-clean-source`, `zkit-port-system` or
+`zkit-start-project`, and finish with `zkit-finish`.

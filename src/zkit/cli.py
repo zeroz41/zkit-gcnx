@@ -290,6 +290,22 @@ def build_parser() -> argparse.ArgumentParser:
                         "code wherever it lines up (no FILE: the maps that came with the original's disc)")
     c.add_argument("--write", action="store_true", help="with --map: rewrite the target's splits.txt and symbols.txt")
     c.add_argument("--limit", type=int, default=30)
+    c = add("fold", help="Fold split units that are one source file: `plan` the groups the original's shared data "
+                         "proposes (with the units between them, two-file evidence and data to extend over), `check` "
+                         "merges each group's sources and compiles the merge with the parts' own commands, `apply` "
+                         "writes the splits, sources and unit lists, rebuilds once and undoes what the build refutes")
+    c.add_argument("action", choices=("plan", "check", "apply"))
+    c.add_argument("units", nargs="*", help="only the groups holding these units (or group names, for apply)")
+    c.add_argument("--groups", type=Path, help="check/apply: the groups from this JSON (default for apply: "
+                                               "build/zkit-fold/check.json)")
+    c.add_argument("--force", action="store_true", help="check: every group, not only READY ones; apply: also the "
+                                                        "groups whose check lost a function (the build still decides)")
+    c.add_argument("--into", help="the folded unit's name (default: the first part not named after an address)")
+    c.add_argument("--parts", action="store_true", help="apply: UNITS are one fold's parts, merged by hand into "
+                                                        "--source")
+    c.add_argument("--source", type=Path, help="with --parts: the merged source")
+    c.add_argument("--flags-of", help="with --parts: the part whose build flags the folded unit keeps")
+    c.add_argument("--limit", type=int, default=40)
     c = add("carve", help="Move the definitions a split gives a piece unit (`file_<address>`, a part of a source "
                           "file another build compiled on its own) from the file into the piece's own source; what "
                           "they use from the file moves, is copied or is declared with them. A plan unless --write")
@@ -904,6 +920,7 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
         return data, render.carve(data)
     if command == "units":
         from . import units
+        project = project.with_overlay(here, worktree) if here else project   # a worktree checks its own splits
         if args.map is not None:
             from . import mapalign
             data = mapalign.adopt_project(project, target, args.map.expanduser().resolve() if str(args.map) != "."
@@ -917,6 +934,40 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
             units.write_splits(data, args.splits.expanduser().resolve())
             data["written"] = str(args.splits)
         return data, render.units_proposal(data, args.limit) + (f"\nwrote {args.splits}" if args.splits else "")
+    if command == "fold":
+        from . import fold
+        project = project.with_overlay(here, worktree) if here else project   # a worktree folds its own splits
+        if args.parts:
+            if len(args.units) < 2:
+                raise ValueError("--parts: name every unit of the fold, in address order")
+            into = args.into or fold.pick_into(args.units)
+            group = {"name": fold._slug(args.units, into), "parts": args.units, "into": into, "check": "CLEAN",
+                     "file": str(args.source.expanduser().resolve()) if args.source else None,
+                     "flags_of": args.flags_of or args.units[0], "two_files": [], "foreign": [], "extend": {}}
+            if args.action != "apply" or not args.source:
+                raise ValueError("--parts applies a fold you merged yourself: `zkit fold apply --parts A B ... "
+                                 "--source MERGED`")
+            data = fold.apply(project, target, [group], force=True)
+            return data, fold.render_apply(data)
+        if args.action == "plan":
+            data = fold.plan(project, target, args.units)
+            return data, fold.render_plan(data, args.limit)
+        if args.action == "check":
+            groups = None
+            if args.groups:
+                groups = fold.load_checked(args.groups.expanduser().resolve(), args.units)
+            data = fold.check(project, target, args.units, groups=groups, every=args.force)
+            return data, fold.render_check(data, args.limit)
+        config = project.target(target)
+        checked = args.groups or project.root(config["repository"]) / "build" / "zkit-fold" / "check.json"
+        if not checked.is_file():
+            raise ValueError(f"No checked folds at {checked}: run `zkit fold check` first")
+        chosen = fold.load_checked(checked.expanduser().resolve(), args.units)
+        for group in chosen:
+            if args.into and len(chosen) == 1:
+                group["into"] = args.into
+        data = fold.apply(project, target, chosen, force=args.force)
+        return data, fold.render_apply(data)
     if command == "apply":
         from . import apply
         data = apply.renames(project, target)
