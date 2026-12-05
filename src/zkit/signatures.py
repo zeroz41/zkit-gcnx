@@ -24,7 +24,9 @@ compare without a drive letter (`evidence_text`). Code that differs from a donor
 (`Matcher.families`) needs its neighbours to agree. Between two functions an original donor places in one order
 (`gaps`), the functions of one shape, or of one such family, pair in order (or, more copies of one shape on one
 side, by their references), and what is left pairs as changed code: one on each side, the pair that shares by far
-the most of what it refers to, or, aligned in order, the pair whose code is by far the most alike. A
+the most of what it refers to, or, aligned in order, the pair whose code is by far the most alike. Between two
+functions of one compiled object (a link keeps an object's functions in its order), the pairs every longest in-order
+alignment of the same code makes name the functions (`_State.in_order`). A
 function whose code changed still calls what it called: its one unnamed callee is its donors' one unclaimed callee,
 and its calls pair with its donors' in order between the calls both name (`calls`, `call_order`); its other
 references pair the same way and name the data, tables and functions they point into (`data_order`). Every name is
@@ -72,6 +74,7 @@ SHARED_BITS = 8.5        # what changed code must still share with its donor (-l
 SIMILAR = 0.5            # how alike changed code must be to pair by likeness (`_State.similar`)
 SIMILAR_MARGIN = 0.05    # by how much it must beat every other pairing of either function in its gap
 SIMILAR_PAIRS = 40000    # the largest gap (target functions times donor functions) compared that way
+ALIGNED_PAIRS = 1000000  # the largest gap of an object's run aligned in order (`_State.in_order`)
 # AArch64 instructions that hold an immediate: (mask, value) of the class, then the immediate's bits
 AARCH64_IMMEDIATES = ((0x3B000000, 0x39000000, 0x003FFC00),    # load/store, unsigned scaled offset
                       (0x3A000000, 0x28000000, 0x003F8000),    # load/store pair
@@ -197,8 +200,8 @@ class Reference:
 @dataclass
 class Signature:
     """One donor function: its key, size and shape, what each relocation names, the unit it was in, the keys
-    of the functions the donor placed before and after it, and its place in the donor original's layout (an
-    original's functions only; an object's have none)."""
+    of the functions the donor placed before and after it, and its place in the donor's layout (an original's
+    functions, and the functions of an object's run once `Matcher` lays the runs out)."""
     key: str
     size: int
     shape: str
@@ -355,6 +358,7 @@ class Donor:
     platform: str = ""                                                   # gamecube or switch (empty: unknown)
     weak: list[str] = field(default_factory=list)                        # data keys that are weak (an inline's
                                                                          # static, a template's member or table)
+    runs: list[list[str]] = field(default_factory=list)                  # objects' functions in their order
 
 
 def _units(rows: list[tuple[int, int, str]]):
@@ -487,7 +491,7 @@ def add_object(donor: Donor, elf, unit: str = "") -> None:
         section = elf.sections[index]
         data = elf.data(section)
         relocations = elf.relocations(section) if section.type != SHT_NOBITS else []
-        order, found = [], []
+        order, found, run = [], [], []
         for symbol in sorted(symbols, key=lambda s: s.value):
             named = None if unnamed(symbol.name) else key(symbol.name, symbol.bind, unit)
             if symbol.kind == "object" and named and symbol.name.startswith("__vt__") and symbol.size >= 12:
@@ -500,6 +504,8 @@ def add_object(donor: Donor, elf, unit: str = "") -> None:
             if symbol.kind != "func" or not symbol.size:
                 continue
             order.append(named)
+            if symbol.bind != "weak":
+                run.append(named or "")
             if not named:
                 continue
             body = data[symbol.value:symbol.value + symbol.size]
@@ -516,6 +522,8 @@ def add_object(donor: Donor, elf, unit: str = "") -> None:
                                    donor.name, weak=symbol.bind == "weak"))
         _neighbours(found, order)
         donor.signatures += found
+        if len(run) > 1:
+            donor.runs.append(run)
 
 
 ITANIUM_DATA = ("_ZTI", "_ZTS", "_ZTV", "_ZTT")     # typeinfo, its name, a class table, a VTT: never a slot's code
@@ -547,7 +555,7 @@ def _add_aarch64_object(donor: Donor, elf, unit: str, rows: dict[int, list]) -> 
                 and named[1] not in donor.weak:
             donor.weak.append(named[1])
         return named
-    order, found = [], []
+    order, found, run = [], [], []
     for index in sorted(held):
         section = elf.sections[index]
         if section.type == SHT_NOBITS:
@@ -570,6 +578,8 @@ def _add_aarch64_object(donor: Donor, elf, unit: str, rows: dict[int, list]) -> 
                 continue
             weak = symbol.bind == "weak"
             order.append(None if weak else named)
+            if not weak:
+                run.append(named or "")
             if not named:
                 continue
             body = data[symbol.value:symbol.value + symbol.size]
@@ -595,6 +605,8 @@ def _add_aarch64_object(donor: Donor, elf, unit: str, rows: dict[int, list]) -> 
                                    tuple(Reference(o, k, t) for o, k, t in shaped), unit, donor.name, weak=weak))
     _neighbours(found, order)
     donor.signatures += found
+    if len(run) > 1:
+        donor.runs.append(run)
 
 
 def _inline_units(donor: Donor, every_object: bool) -> None:
@@ -757,7 +769,7 @@ def save(donor: Donor) -> Path:
              s.weak] for s in donor.signatures]
     data = {"version": VERSION, "name": donor.name, "built": donor.built, "sources": donor.sources,
             "images": donor.images, "tables": donor.tables, "sizes": donor.sizes, "layout": donor.layout,
-            "platform": donor.platform, "functions": rows, "weak": donor.weak}
+            "platform": donor.platform, "functions": rows, "weak": donor.weak, "runs": donor.runs}
     temporary = path.with_name(path.name + ".partial")
     with gzip.open(temporary, "wt", encoding="utf-8") as stream:
         json.dump(data, stream, separators=(",", ":"))
@@ -778,7 +790,7 @@ def load(name: str) -> Donor:
                             unit, data["name"], before, after, place, code, bool(weak and weak[0]))
                   for shape, k, size, unit, before, after, refs, place, code, *weak in data["functions"]]
     return Donor(data["name"], signatures, data["tables"], data["sizes"], data["images"], data["sources"],
-                 data["built"], data["layout"], data["platform"], data.get("weak", []))
+                 data["built"], data["layout"], data["platform"], data.get("weak", []), data.get("runs", []))
 
 
 def listed() -> list[str]:
@@ -843,10 +855,37 @@ class Matcher:
         self.sizes: dict[str, set[int]] = collections.defaultdict(set)
         same = _canonical(donors)
         self.weak = {same.get(name, name) for donor in donors for name in donor.weak}
+        # each donor original's layout, then each object's run of functions (`Donor.runs`), each run starting at a
+        # place of its own (`runs`) that no gap crosses: a link keeps one object's functions in their order, but
+        # orders its objects its own way
+        self.layouts: dict[str, list[str | None]] = {}
+        self.runs: dict[str, list[int]] = {}
+        placing: dict[int, int] = {}                        # id of an object's signature -> its place in its run
+        for donor in donors:
+            layout = list(donor.layout)
+            if donor.runs:
+                own: dict[str, list[Signature]] = collections.defaultdict(list)
+                for signature in donor.signatures:
+                    if signature.place is None and not signature.weak:
+                        own[signature.key].append(signature)
+                starts = self.runs[donor.name] = []
+                for run in donor.runs:
+                    starts.append(len(layout))
+                    layout.append(None)
+                    for named in run:
+                        found = own.get(named, ())
+                        if len(found) == 1:                 # a key two objects define has no one place
+                            placing[id(found[0])] = len(layout)
+                        layout.append(found[0].shape if len(found) == 1 else None)
+            if layout:
+                self.layouts[donor.name] = layout
         for donor in donors:
             for signature in donor.signatures:
+                place = placing.get(id(signature))
                 if same or any(r.token and r.token[0] == "s" and DRIVE.match(r.token[1]) for r in signature.references):
                     signature = _canonical_signature(signature, same)
+                if place is not None:
+                    signature = replace(signature, place=place)
                 self.by_shape[signature.shape].append(signature)
                 self.by_key[signature.key].append(signature)
             for name, slots in donor.tables.items():
@@ -913,8 +952,7 @@ class Matcher:
         self._text_sets: tuple | None = None
         self._vtables = None
         self._itanium_tables: dict | None = None
-        # each donor original's layout, and its named functions by place
-        self.layouts = {donor.name: donor.layout for donor in donors if donor.layout}
+        # each donor's named functions by place
         self.placed = {(s.donor, s.place): s for entries in self.by_key.values() for s in entries
                        if s.place is not None}
         self._weights: dict[tuple, float] | None = None
@@ -1485,7 +1523,8 @@ class _State:
         was added). A gap whose matches would cross is left alone. A short copy paired by its references alone (copies
         more on one side, or in an order a reference of one pair contradicts), a thin wrapper of a call every class
         makes, needs a neighbour with its donor neighbour's code: an update that replaced a class keeps its wrappers'
-        calls. What is left on both sides then pairs as changed code (`changed_code`)."""
+        calls. What is left on both sides then pairs as changed code (`changed_code`). Two functions of one object's
+        run (`Donor.runs`) bound a gap the same way, aligned by `in_order`; two objects' functions bound none."""
         functions, index = self.m.program.functions, self.m.program.function_index
         extents = self.data_extents()
         anchors: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
@@ -1503,10 +1542,14 @@ class _State:
             layout = self.m.layouts.get(donor)
             if not layout:
                 continue
+            starts = self.m.runs.get(donor, [])
             rows.sort()
             for (i, a), (j, b) in zip(rows, rows[1:]):
                 if j - i < 2 or b - a < 2:
                     continue
+                run = bisect.bisect(starts, a)
+                if run != bisect.bisect(starts, b):
+                    continue                             # two objects' functions: a link orders objects its own way
                 between = [functions[k].address for k in range(i + 1, j)]
                 ours: dict[object, list[int]] = collections.defaultdict(list)   # group -> open functions, in order
                 for t in between:
@@ -1519,7 +1562,13 @@ class _State:
                     if group in ours and (signature is None or signature.key not in self.owner):
                         theirs[group].append(signature)
                 matches, by_references = [], set()
-                for group, targets in ours.items():
+                if run:                                  # an object's run: what aligns in one way only
+                    paired = {group for group, found in theirs.items() if any(found)}
+                    matches = self.in_order(sorted(t for group in paired for t in ours[group]),
+                                            [s for q in range(a + 1, b) if (s := self.m.placed.get((donor, q)))
+                                             is not None and s.key not in self.owner
+                                             and self.m.group(signature=s) in ours])
+                for group, targets in ours.items() if not run else ():
                     candidates = theirs.get(group, [])
                     if len(candidates) == len(targets):          # as many on both sides: in order
                         pairs = [(t, s) for t, s in zip(targets, candidates) if s is not None]
@@ -1547,11 +1596,43 @@ class _State:
                     else:                                        # a sibling in a family whose immediates moved
                         self.name(t, signature.key, "function", "layout" + ("+references" if agreed[0] else ""),
                                   None, [signature])
+                if run:
+                    continue                             # an object's code is not its original's: no changed code
                 rest = [t for t in between if t not in self.known and t not in self.banned_addresses]
                 left = [s for q in range(a + 1, b) if (s := self.m.placed.get((donor, q))) is not None
                         and s.key not in self.owner and s.key not in self.banned_keys]
                 for t, signature, evidence in self.changed_code(rest, left, extents):
                     self.name(t, signature.key, "function", evidence, None, [signature])
+
+    def in_order(self, targets: list[int], candidates: list[Signature]) -> list[tuple[int, Signature]]:
+        """One gap of an object's run: its open target functions against the object's functions between the same two
+        names, both in order. Of the alignments pairing the most functions of one group (`Matcher.group`) whose
+        references do not disagree, never crossing, the pairs every one of them makes. The link kept the object's
+        functions in its order less what it dropped (code the original inlined or did not need), and copies of
+        inline and template functions another object gave it may sit among them, so either side skips functions;
+        a function that pairs one way in one longest alignment and another way (or not at all) in another stays:
+        which copy of a run of copies a build dropped is not said by the order."""
+        n, m = len(targets), len(candidates)
+        if not n or not m or n * m > ALIGNED_PAIRS:
+            return []
+        theirs = [self.m.group(signature=s) for s in candidates]
+        pairs = [[g == h and self.support(s, self.m.shapes[t]) is not None for s, h in zip(candidates, theirs)]
+                 for t, g in ((t, self.m.group(t)) for t in targets)]
+        head = [[0] * (m + 1) for _ in range(n + 1)]     # the most pairs of targets[:i] with candidates[:j]
+        tail = [[0] * (m + 1) for _ in range(n + 1)]     # the most pairs of targets[i:] with candidates[j:]
+        for i in range(n):
+            for j in range(m):
+                head[i + 1][j + 1] = head[i][j] + 1 if pairs[i][j] else max(head[i][j + 1], head[i + 1][j])
+        for i in range(n - 1, -1, -1):
+            for j in range(m - 1, -1, -1):
+                tail[i][j] = tail[i + 1][j + 1] + 1 if pairs[i][j] else max(tail[i + 1][j], tail[i][j + 1])
+        most = head[n][m]
+        found = []
+        for i in range(n):
+            ways = [j for j in range(m) if pairs[i][j] and head[i][j] + 1 + tail[i + 1][j + 1] == most]
+            if len(ways) == 1 and max(head[i][k] + tail[i + 1][k] for k in range(m + 1)) < most:
+                found.append((targets[i], candidates[ways[0]]))
+        return found
 
     def alike_neighbour(self, address: int, signature: Signature) -> bool:
         """A target function's neighbour, named or not, has the code of the donor function's neighbour there."""

@@ -955,6 +955,64 @@ class SwitchSignatureTests(unittest.TestCase):
         found = {p.address: p for p in signatures.propose(Program.from_symbols(Switch(), elf, symbols), [donor])}
         self.assertEqual((found[at["_Z6callerPii"]].name, found[at["_Z6callerPii"]].unit), ("_Z6callerPii", unit))
 
+    def test_an_objects_functions_name_a_run_of_copies_in_order(self):
+        """A file of generated accessors, compiled with a section per function: each getter's code is every
+        other's (its own static's address and a shared helper's call are relocated), so neither shape nor
+        references single one out while the statics are unnamed. A later build of the file has no setters
+        between the getters (one function sets them all after the rest): between the two functions named by
+        their own code, the object's functions align with the build's in one way only, the setters skipped, so
+        each getter takes its name and names its static. Without the object's order none is placed (a getter's
+        neighbour in the object is a setter). Where the build dropped one getter of the run, which one is not said
+        by the order: the getters it could be stay unnamed."""
+        names = ("Alpha", "Beta", "Gamma", "Delta")
+        helper = ("__attribute__((noinline)) long lookup(long slot, int row) { long t = slot;\n"
+                  "  for (int i = 0; i < row; i++) t = t * 31 + (t >> 7) - i * (t & 3); return t ^ 0x5151; }\n")
+        bodies = ("{ int t = 1; for (int i = 0; i < n; i++) t = t * 31 + (v[i] >> 2) - i;\n"
+                  "  for (int i = n - 1; i >= 0; i--) t ^= v[i] * (i + 3); return t ^ 0x1234; }\n",
+                  "{ int t = 9; for (int i = 0; i < n; i++) t = t * 17 - (v[i] << 3) + i;\n"
+                  "  for (int i = 0; i < n; i++) t += v[i] * v[i]; return t ^ 0x4321; }\n")
+
+        def source(setters: bool, getters=names) -> str:
+            text = "".join(f"static long s_{n.lower()};\n" for n in names) + helper
+            text += "int first(int *v, int n) " + bodies[0]
+            for n in names:
+                if setters:
+                    text += f"void init{n}(long v) {{ s_{n.lower()} = v; }}\n"
+                if n in getters:
+                    text += f"long get{n}(int row) {{ return s_{n.lower()} ? lookup(s_{n.lower()}, row) : 0; }}\n"
+            text += "int last(int *v, int n) " + bodies[1]
+            if not setters:
+                text += "void setAll(long *v) {" + "".join(f" s_{n.lower()} = v[{i}];"
+                                                          for i, n in enumerate(names)) + " }\n"
+            return text
+        flags = ("-fvisibility=hidden", "-ffunction-sections")
+        self.module("fields", source(True), hide=False, flags=flags)
+        folder = self.root / "objects" / "game"
+        folder.mkdir(parents=True)
+        shutil.copy(self.root / "fields.o", folder / "built.o")
+        donor = signatures.build("compiled", objects=[self.root / "objects"])
+        self.assertEqual([signatures.display(k) for k in donor.runs[0][:4]],
+                         ["_Z6lookupli", "_Z5firstPii", "_Z9initAlphal", "_Z8getAlphai"])
+        elf, symbols, at = self.module("target", source(False), hide=True, flags=flags)
+        program = Program.from_symbols(Switch(), elf, symbols)
+        found = {p.address: (p.name, p.evidence) for p in signatures.propose(program, [donor])}
+        get = lambda n: f"_Z{len(n) + 3}get{n}i"
+        static = lambda n: f"_ZL{len(n) + 2}s_{n.lower()}"
+        for n in names:
+            self.assertEqual(found.get(at[get(n)], ("",))[0], get(n))
+            self.assertIn("layout", found[at[get(n)]][1])
+            self.assertEqual(found.get(at[static(n)], ("",))[0], static(n))
+        self.assertNotIn(at["_Z6setAllPl"], found)
+        donor.runs = []                                      # an object donor as read before it kept its order
+        found = {p.address: p.name for p in signatures.propose(program, [donor])}
+        self.assertFalse({at[get(n)] for n in names} & set(found))
+        donor = signatures.build("compiled", objects=[self.root / "objects"])
+        elf, symbols, at = self.module("dropped", source(False, ("Alpha", "Gamma", "Delta")), hide=True, flags=flags)
+        found = {p.address: p.name for p in signatures.propose(Program.from_symbols(Switch(), elf, symbols), [donor])}
+        self.assertNotIn(at["_Z8getAlphai"], found)
+        self.assertNotIn(at["_Z8getGammai"], found)
+        self.assertEqual(found.get(at["_Z5firstPii"]), "_Z5firstPii")
+
     def test_cache_keeps_the_layout(self):
         elf, symbols, _ = self.module("donor", SWITCH_DONOR, hide=False)
         donor = signatures.build("earlier", elf, symbols)
@@ -965,6 +1023,12 @@ class SwitchSignatureTests(unittest.TestCase):
         self.assertEqual([s.weak for s in loaded.signatures], [s.weak for s in donor.signatures])
         self.assertTrue(any(s.weak for s in loaded.signatures))
         self.assertTrue(signatures.remove("earlier"))
+        self.module("compiled", COMPILED, hide=False, **RELAXING)
+        donor = signatures.build("compiled", objects=[self.root / "compiled.o"])
+        self.assertTrue(donor.runs)
+        signatures.save(donor)
+        self.assertEqual(signatures.load("compiled").runs, donor.runs)
+        self.assertTrue(signatures.remove("compiled"))
 
 
 if __name__ == "__main__":
