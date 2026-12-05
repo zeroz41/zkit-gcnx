@@ -691,6 +691,28 @@ class QualityTests(unittest.TestCase):
             self.assertIsNotNone(image)
             self.assertEqual(quality.image_range(project.with_overlay("decomp", Path(folder) / "wt"), "decomp"), image)
 
+    def test_image_range_skips_a_switch_module(self):
+        """A Switch module has a bss range but segments, not DOL sections: no image range is read from it (and
+        nothing fails), so the address checks stay off unless the manifest gives `quality.image`."""
+        from unittest import mock
+
+        class Module:   # the shape of a loaded Switch module: segments and a bss property, no sections
+            segments = [object()]
+
+            @property
+            def bss(self):
+                return (0x1000, 0x200)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "project.json").write_text(json.dumps({
+                "schema_version": 1, "id": "image", "repositories": {"decomp": {"root": ".", "role": "decomp"}},
+                "targets": {"t": {"repository": "decomp", "module": "main", "original": "orig/main.nso"}}}),
+                encoding="utf-8")
+            project = Project.load(root / "project.json")
+            with mock.patch("zkit.inspect_dol._dol", return_value=Module()):
+                self.assertIsNone(quality.image_range(project, "decomp"))
+
     def test_casts_judged_by_declared_type(self):
         """A cast is judged by its variable's declared type (local, parameter, else file scope): to the type it has
         is redundant_cast; a `void *` (not `const void *`) cast back to a type is void_value, once; a pointer or an

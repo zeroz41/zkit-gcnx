@@ -1975,7 +1975,7 @@ def image_range(project: Project | None, repo: str | None) -> tuple[int, int] | 
             image = _dol(project, name)
         except (ValueError, OSError):
             continue
-        if not hasattr(image, "bss") or not image.sections:   # a GameCube/Wii DOL
+        if not getattr(image, "sections", None) or not hasattr(image, "bss"):   # only a GameCube/Wii DOL
             continue
         start = min(s.address for s in image.sections)
         end = max([s.address + s.size for s in image.sections] + [image.bss[0] + image.bss[1]])
