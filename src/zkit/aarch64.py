@@ -220,6 +220,45 @@ def track_addresses(words: list[int], start: int, load64=None) -> dict[int, tupl
     return out
 
 
+def track_bases(words: list[int], start: int) -> dict[int, tuple[int, int, str]]:
+    """{pc: (base, address, kind)} for each load or store through a register holding a whole address an adrp and
+    an add formed (`adrp x23, page; add x23, x23, #lo; ...; str x0, [x23, #0x18]`), as clang reaches the objects
+    it merges into one block (a file's statics, `.L_MergedGlobals`): one base, then offsets from it. An add of an
+    immediate to such a register keeps a base at the new address. A callee-saved register keeps its base across a
+    call; any other write ends it. Only addresses an adrp formed, never a pointer loaded from a slot."""
+    state: dict[int, tuple[str, int]] = {}        # register: ("page", page) or ("base", address)
+    out: dict[int, tuple[int, int, str]] = {}
+    joins = _Joins(words)
+    for index, word in enumerate(words):
+        state = joins.enter(index, state)
+        joins.leave(index, word, state)
+        pc = start + index * 4
+        rd, rn = word & 31, word >> 5 & 31
+        held = state.get(rn)
+        if word & 0x9F000000 == 0x90000000:                       # adrp
+            imm = _sign(((word >> 5 & 0x7FFFF) << 2) | (word >> 29 & 3), 21) << 12
+            state[rd] = ("page", (pc & ~0xFFF) + imm)
+            continue
+        if word & 0xFF800000 == 0x91000000 and held is not None:  # add (immediate), 64 bit
+            imm = (word >> 10 & 0xFFF) << (12 if word >> 22 & 1 else 0)
+            state[rd] = ("base", held[1] + imm)
+            continue
+        if word & 0x3B000000 == 0x39000000 and held is not None:  # ldr/str (unsigned immediate)
+            kind = _ldst_kind(word)
+            if held[0] == "base":
+                out[pc] = (held[1], held[1] + ((word >> 10 & 0xFFF) << _ldst_scale(word)), kind)
+            if kind != "store" and not word >> 26 & 1:            # an integer load replaces its target
+                state.pop(rd, None)
+            continue
+        if word & 0xFC000000 == 0x94000000 or word & 0xFFFFFC1F == 0xD63F0000:  # bl / blr
+            for register in range(19):
+                state.pop(register, None)
+            continue
+        for register in written(word):
+            state.pop(register, None)
+    return out
+
+
 THIS = "this"
 
 

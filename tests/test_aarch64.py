@@ -82,6 +82,25 @@ class IndirectCallTests(unittest.TestCase):
         self.assertEqual(aarch64.indirect_calls([0xD63F0100, 0xD65F03C0]), 1)
 
 
+class BaseTests(unittest.TestCase):
+    def test_an_offset_from_a_formed_address_is_an_access_from_that_base(self):
+        """`adrp x23; add x23, x23, #0x2a8` and `adrp x8; add x8, x8, #0x100` form two whole addresses: a load at
+        [x8, #0x10] and, after a call, a store at [x23, #8] reach base + offset; the call ends x8's base (caller-
+        saved), not x23's, so the last load through x8 reaches nothing known. track_addresses sees only the adds."""
+        # adrp x23; add x23, x23, #0x2a8; adrp x8; add x8, x8, #0x100; ldr x1, [x8, #0x10]; bl; str x0, [x23, #8];
+        # ldr x1, [x8, #0x10]; ret
+        words = [0x90000037, 0x910AA2F7, 0x90000028, 0x91040108, 0xF9400901, 0x94000040, 0xF90006E0, 0xF9400901,
+                 0xD65F03C0]
+        self.assertEqual(sorted(aarch64.track_bases(words, 0x1000).items()),
+                         [(0x1010, (0x5100, 0x5110, "load")), (0x1018, (0x52A8, 0x52B0, "store"))])
+        self.assertEqual(sorted(a for a, _ in aarch64.track_addresses(words, 0x1000).values()), [0x5100, 0x52A8])
+
+    def test_a_load_from_a_page_is_no_base(self):
+        """`adrp x8; ldr x8, [x8, #0x10]` loads a pointer (a slot): x8 then holds no address the code formed."""
+        # adrp x8; ldr x8, [x8, #0x10]; ldr x0, [x8, #8]; ret
+        self.assertEqual(aarch64.track_bases([0x90000028, 0xF9400908, 0xF9400500, 0xD65F03C0], 0x1000), {})
+
+
 class RelocationTests(unittest.TestCase):
     def test_an_add_into_the_page_register_ends_the_page(self):
         """`adrp x8, page; add x8, x8, #0x110` leaves x8 holding the whole address: a load through it after that

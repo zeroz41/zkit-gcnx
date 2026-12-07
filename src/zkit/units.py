@@ -74,6 +74,7 @@ class Evidence:
     direct: set[tuple[int, int, str]] = field(default_factory=set)    # separations the code itself states
     borrowed: set[tuple[int, int, str]] = field(default_factory=set)  # separations only another build gives
     reach: list[tuple[int, int, str]] = field(default_factory=list)   # a unit-local object's users (`_direct_reach`)
+    static_users: dict = field(default_factory=dict)   # an object every user forms directly -> its users (`_direct_reach`)
     names: dict[int, str] = field(default_factory=dict)        # function index -> `Class::method` it cites
     placed: set[int] = field(default_factory=set)              # function indexes whose file is another build's unit
     classed: set[int] = field(default_factory=set)             # function indexes whose file is their class's
@@ -171,7 +172,7 @@ def evidence(program: Program, placed: dict[int, str] | None = None, sources: It
     firsts = _first_users(program)
     ev = Evidence(local, joins + firsts, separations, firsts=firsts)
     ev.globals = {row for row, (o, fs) in zip(joins, tight) if _through_got(program, o, fs)}
-    ev.reach = _direct_reach(program, users, shared | initialized)
+    ev.reach = _direct_reach(program, users, shared | initialized, _merged_users(program), ev.static_users)
     ev.sources = set(sources)
     _file_evidence(program, ev, placed)
     ev.reach = _cited_reach(ev)
@@ -232,19 +233,65 @@ def _through_got(program: Program, o: DataObject, fs) -> bool:
     return False
 
 
-def _direct_reach(program: Program, users, skip: set[int]) -> list[tuple[int, int, str]]:
+def _direct_reach(program: Program, users, skip: set[int], merged=None, found=None) -> list[tuple[int, int, str]]:
     """Switch, built -fPIC with default visibility (`got_globals`): code reaches a global through its `.got` slot,
     its own unit's too; a writable object every user forms the address of directly (adrp, no slot) is a file's static (or
     hidden): all its users are the unit defining it, however far apart. Another build's placements do not cut them
-    apart (`boundaries`) where the code in the span cites its file (`_cited_reach`); its own citations still do."""
+    apart (`boundaries`) where the code in the span cites its file (`_cited_reach`); its own citations still do.
+    `merged` (`_merged_users`): the functions reaching an object at an offset from another one's address they form,
+    one block of a file's statics: its users too. `found` gets every object so formed (however near its users) and
+    its functions."""
     if program.platform.name != "switch" or not got_globals(program.cflags):
         return []
+    merged = merged or {}
+    from .aarch64 import track_addresses
+    formed: dict[int, list[int]] = {}             # function index -> the addresses its code forms itself
+
+    def direct(o: DataObject, fs) -> bool:        # `_formed_directly`, each function's code read once
+        for i in fs:
+            if i not in formed:
+                f = program.functions[i]
+                formed[i] = [a for a, _ in track_addresses(program.platform.words(program.image, f.address, f.size),
+                                                           f.address, None).values()]
+            if not any(o.address <= a < o.address + max(o.size, 1) for a in formed[i]):
+                return False
+        return True
     out = []
-    for o, fs in users.items():
-        if o.section not in WRITABLE_SECTIONS or o.address in skip or len(fs) < 2 or max(fs) - min(fs) <= TIGHT:
+    for o in set(users) | set(merged):
+        fs = users.get(o, set())
+        every = fs | merged.get(o, set())
+        if o.section not in WRITABLE_SECTIONS or o.address in skip or not every:
             continue
-        if _formed_directly(program, o, fs):
-            out.append((min(fs), max(fs), f"{o.name} ({o.section}) is formed directly, never through the GOT"))
+        wide = len(every) >= 2 and max(every) - min(every) > TIGHT
+        if (wide or found is not None) and direct(o, fs):
+            if wide:
+                out.append((min(every), max(every), f"{o.name} ({o.section}) is formed directly, never through the GOT"))
+            if found is not None:
+                found[o] = every
+    return sorted(out)
+
+
+def _merged_users(program: Program) -> dict[DataObject, set[int]]:
+    """Switch (clang): a file's statics merged into one block (`.L_MergedGlobals`) are reached from one base
+    address: the code forms the first one's address (adrp, add) and loads or stores the others at offsets from it
+    (`aarch64.track_bases`). {object: the functions reaching it so}, for the writable objects such an offset lands
+    in other than the base's own, in the base's section. Only the functions forming a writable object's whole
+    address are read."""
+    if program.platform.name != "switch":
+        return {}
+    from .aarch64 import track_bases
+    out: dict[DataObject, set[int]] = collections.defaultdict(set)
+    for i, rows in program.refs.items():
+        if not any(kind == "addr" and (o := program.object_at(a)) is not None and o.section in WRITABLE_SECTIONS
+                   for _, a, kind in rows):
+            continue
+        f = program.functions[i]
+        for base, address, _ in track_bases(program.platform.words(program.image, f.address, f.size),
+                                            f.address).values():
+            held, found = program.object_at(base), program.object_at(address)
+            if held is not None and found is not None and found is not held and found.section == held.section \
+                    and held.section in WRITABLE_SECTIONS:
+                out[found].add(i)
     return out
 
 
@@ -2911,6 +2958,71 @@ class Units:
         return None
 
 
+def _file_statics(ev: Evidence) -> list[tuple[DataObject, set[int]]]:
+    """The `_direct_reach` objects (`ev.static_users`) no name declares a global: a name of internal linkage, a
+    compiler local's or none (a placeholder). A named global formed directly may be hidden, a library's or a
+    class's static member its own file defines: where its users are says nothing of the file defining it."""
+    from .analyze import _internal
+    from .score import placeholder
+    return sorted(((o, fs) for o, fs in ev.static_users.items()
+                   if o.scope == "local" or _internal(o.name) or placeholder(o.name)), key=lambda r: r[0].address)
+
+
+def _static_moves(program: Program, ev: Evidence, units: Units, unit_of: list, folds: list) -> tuple[list, list]:
+    """Switch: a file's static (`ev.static_users`: formed directly, its users however far apart) lies in the unit
+    whose code reaches it, so one inside another unit's data range that only one unit's code reaches (two units a
+    fold joins count as one) is that unit's, and the boundary is wrong. Moved as runs: the objects from it to the
+    edge of the range holding it must all be such statics of the one unit, else the range is not cut (the evidence
+    says only that the range is wrong). {unit, from, section, start, end, objects}, the start and end of the run;
+    and (object, unit, users) for such statics in no unit (claims)."""
+    statics = _file_statics(ev)
+    if not statics:
+        return [], []
+    root: dict[str, str] = {}
+
+    def find(u: str) -> str:
+        while root.get(u, u) != u:
+            u = root[u]
+        return u
+    for a, b in folds:
+        root[find(a)] = find(b)
+    owner: dict[int, str] = {}                     # object address -> the one unit whose code reaches it
+    reached = []
+    for o, fs in statics:
+        homes = {unit_of[i] for i in fs}
+        if None in homes or len({find(u) for u in homes}) != 1:
+            continue
+        held, unit = units.at(o.address), collections.Counter(unit_of[i] for i in fs).most_common(1)[0][0]
+        if held is None:
+            reached.append((o, unit, len(fs)))
+        elif find(held) != find(unit):
+            owner[o.address] = unit
+    if not owner:
+        return [], reached
+    objects = sorted((o for o in getattr(program, "objects", ()) if o.section in WRITABLE_SECTIONS),
+                     key=lambda o: o.address)
+    starts = [o.address for o in objects]
+    text = program.platform.text
+    out = []
+    for lo, hi, unit, section in units.ranges:
+        inside = objects[bisect.bisect_left(starts, lo):bisect.bisect_left(starts, hi)]
+        moved = [o.address in owner for o in inside]
+        if not any(moved) or len({owner[o.address] for o in inside if o.address in owner}) != 1:
+            continue
+        to = next(owner[o.address] for o in inside if o.address in owner)
+        first = moved.index(True)
+        last = len(moved) - 1 - moved[::-1].index(True)
+        if not all(moved[first:last + 1]) or (first and last != len(moved) - 1):
+            continue                               # not one run at an edge of the range
+        start = lo if not first else inside[first].address
+        end = hi if last == len(moved) - 1 else inside[last + 1].address
+        if (start, end) == (lo, hi):
+            continue                               # the whole range: a fold or a claim's business
+        out.append({"unit": to, "from": unit, "section": section, "start": text(start), "end": text(end),
+                    "objects": last - first + 1})
+    return out, reached
+
+
 def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int = 60) -> dict[str, Any]:
     """Folds, splits and data claims the evidence proposes for an existing splits.txt."""
     ev = evidence(program)
@@ -2924,6 +3036,14 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
         homes = sorted({unit_of[i] for i in range(lo, hi + 1)} - {None})
         if len(homes) == 2:
             folds[tuple(homes)].append(because)
+    own = {i: f for i, f in ev.files.items() if i not in ev.placed and i not in ev.classed}
+    for o, fs in _file_statics(ev):               # a file's static, however far apart its users: one unit, unless
+        lo, hi = min(fs), max(fs)                 # the code between cites two files (near ones: the tight joins)
+        if hi - lo <= TIGHT:
+            continue
+        homes = sorted({unit_of[i] for i in range(lo, hi + 1)} - {None})
+        if len(homes) == 2 and len({own[i] for i in range(lo, hi + 1) if i in own}) <= 1:
+            folds[tuple(homes)].append(f"{o.name} ({o.section}) is formed directly, never through the GOT")
     for lo, hi, because in ev.ordered:            # a pool out of order is local: every unit it spans is one
         run = [u for u in unit_of[lo:hi + 1] if u is not None]
         if len(set(run)) > 2:
@@ -2963,6 +3083,12 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
                                "used_by": len(info.constructors), "vtable": True})
     fold_rows = sorted(({"units": list(pair), "shared": len(why), "examples": why[:3]}
                         for pair, why in folds.items() if pair not in apart), key=lambda r: -r["shared"])
+    moves, reached = _static_moves(program, ev, units, unit_of, [r["units"] for r in fold_rows])
+    claimed = {c["address"] for c in claims}
+    for o, unit, count in reached:                # a file's static in no unit, its users far apart in one unit
+        if text(o.address) not in claimed and o.section not in LINKER_SECTIONS:
+            claims.append({"object": o.name, "address": text(o.address), "section": o.section, "size": o.size,
+                           "unit": unit, "used_by": count})
     split_rows = sorted(({"unit": unit, "evidence": len(rows),
                           "window": [text(program.functions[rows[0][0] - 1].address),
                                      text(program.functions[rows[0][1]].address)],
@@ -2972,10 +3098,13 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
     return {"linker": [{"unit": unit, "functions": n} for unit, n in sorted(linker.items())],
             "folds": fold_rows[:limit], "folds_total": len(fold_rows), "splits": split_rows[:limit],
             "splits_total": len(split_rows), "claims": claims[:limit], "claims_total": len(claims),
+            "moves": moves[:limit], "moves_total": len(moves),
             "claimed_bytes": sum(c["size"] for c in claims),
             "limits": "A fold means two units hold one unit's data (a literal, a static, a pool base, one file's "
                       "strings); a split means one unit holds two copies of one literal or code citing two files. "
                       "Claims are data in no unit that only one unit's code uses, and class tables in no unit whose "
                       "constructors are all in one unit. Linker code (a module's PLT stubs) is no unit's. "
+                      "A move is a run of a file's statics at the edge of one unit's data that only another unit's "
+                      "code reaches, the folds applied: the boundary goes there. "
                       "A claim that crosses another unit's range is a fold or a "
                       "data-only unit instead; the link order decides."}

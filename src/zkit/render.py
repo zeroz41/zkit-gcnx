@@ -1224,7 +1224,7 @@ def units_proposal(data: dict, limit: int = 30) -> str:
 
 def units_check(data: dict) -> str:
     out = [f"{data['folds_total']} folds, {data['splits_total']} splits, {data['claims_total']:,} data claims "
-           f"({data['claimed_bytes']:,} bytes)"]
+           f"({data['claimed_bytes']:,} bytes), {data.get('moves_total', 0)} data boundaries to move"]
     for r in data.get("linker", ()):
         out.append(f"linker code in a unit: {r['unit']} holds {r['functions']} of the linker's stubs (.plt): no "
                    "source makes them; drop them from the unit")
@@ -1239,6 +1239,10 @@ def units_check(data: dict) -> str:
         out.append("claims (data in no unit that one unit's code alone uses):")
         out += [f"  {r['address']} {r['object']} ({r['section']}, {r['size']} bytes) -> {r['unit']}"
                 + (" [class table]" if r.get("vtable") else "") for r in data["claims"]]
+    if data.get("moves"):
+        out.append("moves (a file's statics at the edge of one unit's data that another unit's code alone reaches):")
+        out += [f"  {r['section']} {r['start']}-{r['end']} ({r['objects']} objects): {r['from']} -> {r['unit']}"
+                for r in data["moves"]]
     out.append("limits: " + data["limits"])
     return "\n".join(out)
 

@@ -1028,6 +1028,85 @@ class DirectReachTests(unittest.TestCase):
         self.assertEqual(units._cited_reach(ev), [(0, 10, "s")])
 
 
+    def test_an_object_reached_from_another_one_s_address_is_reached_by_that_code(self):
+        """m's only direct user is 70; 0 forms the address of b (the block's first object) and stores into m at an
+        offset from it (`_merged_users`): m's users are 0 and 70, one span; b's own users are only 0."""
+        from unittest import mock
+        code = _Code(80)
+        code.platform.words = lambda image, address, size: [address]
+        b, m = DataObject(0x9000, 8, "lbl_9000", ".bss"), DataObject(0x9008, 8, "lbl_9008", ".bss")
+        code.objects = [b, m]
+        code.object_at = lambda a: next((o for o in code.objects if o.address <= a < o.address + o.size), None)
+        code.refs = {0: [(0x1000, 0x9000, "addr")], 70: [(0x2180, 0x9008, "load")]}
+        bases = lambda words, start: {start + 8: (0x9000, 0x9008, "store")} if start == 0x1000 else {}
+        with mock.patch("zkit.aarch64.track_bases", bases):
+            merged = units._merged_users(code)
+        self.assertEqual(merged, {m: {0}})
+        formed = {0: [0x9000], 70: [0x9008]}
+        rows = lambda words, start, load64: {start + 4 * k: (a, "addr") for k, a in
+                                             enumerate(formed.get((start - 0x1000) // 0x40, []))}
+        found = {}
+        with mock.patch("zkit.aarch64.track_addresses", rows):
+            spans = units._direct_reach(code, {b: {0}, m: {70}}, set(), merged, found)
+        self.assertEqual([(lo, hi) for lo, hi, _ in spans], [(0, 70)])
+        self.assertEqual(found, {b: {0}, m: {0, 70}})
+        from zkit.platform import GameCube
+        code.platform = GameCube()
+        self.assertEqual(units._merged_users(code), {})
+
+
+class FileStaticCheckTests(unittest.TestCase):
+    """`units --check` on a file's statics (`ev.static_users`): folds, moves and claims."""
+
+    def _check(self, statics, files=None):
+        from unittest import mock
+        code = _Code(80)
+        code.sections = []
+        code.objects = sorted(statics, key=lambda o: o.address)
+        splits = [(name, ".text", code.functions[lo].address, code.functions[hi].address + 0x40)
+                  for name, lo, hi in [("a", 0, 9), ("b", 10, 69), ("c", 70, 79)]] + \
+                 [("a", ".bss", 0x9000, 0x9020), ("b", ".bss", 0x9020, 0x9040), ("c", ".bss", 0x9040, 0x9060)]
+        ev = units.Evidence({}, [], [])
+        ev.static_users = statics
+        ev.files = files or {}
+        with mock.patch.object(units, "evidence", return_value=ev), \
+                mock.patch.object(units, "linker_code", return_value=set()):
+            return units.check(code, splits)
+
+    def test_a_static_s_far_users_in_two_units_fold_them_unless_their_code_cites_two_files(self):
+        """s's users 2 and 65 are a's and b's, 60+ functions apart: a+b is a fold. t's users span a, b and c (no
+        fold: a unit between); g is a named global (hidden, perhaps: it says nothing); u's span cites two files."""
+        s = DataObject(0x9010, 8, "_ZN2nsL1sE", ".bss")
+        t, g = DataObject(0x9048, 8, "lbl_9048", ".bss"), DataObject(0x9050, 8, "_ZN1K1gE", ".bss")
+        self.assertEqual([r["units"] for r in self._check({s: {2, 65}})["folds"]], [["a", "b"]])
+        self.assertEqual(self._check({t: {2, 75}, g: {12, 75}})["folds"], [])
+        self.assertEqual(self._check({s: {2, 65}}, {3: "a.cpp", 60: "b.cpp"})["folds"], [])
+        self.assertEqual([r["units"] for r in self._check({s: {2, 65}}, {3: "a.cpp", 60: "a.cpp"})["folds"]],
+                         [["a", "b"]])
+
+    def test_statics_at_the_edge_of_a_unit_s_data_that_another_unit_reaches_move_there(self):
+        """x and y, the last objects of a's .bss, are reached only by b's code: a's boundary moves to x. w, inside
+        b's range with b's own statics around it, says only that the range is wrong. z, in no unit, is c's claim."""
+        x, y = DataObject(0x9010, 8, "lbl_9010", ".bss"), DataObject(0x9018, 8, "lbl_9018", ".bss")
+        own = DataObject(0x9000, 8, "lbl_9000", ".bss")
+        result = self._check({own: {1}, x: {12, 13}, y: {14}})
+        self.assertEqual([(r["unit"], r["from"], r["start"], r["end"], r["objects"]) for r in result["moves"]],
+                         [("b", "a", "0x7100009010", "0x7100009020", 2)])
+        w, after = DataObject(0x9028, 8, "lbl_9028", ".bss"), DataObject(0x9030, 8, "lbl_9030", ".bss")
+        before = DataObject(0x9020, 8, "lbl_9020", ".bss")
+        self.assertEqual(self._check({before: {21}, w: {72}, after: {20}})["moves"], [])
+        z = DataObject(0x9070, 8, "lbl_9070", ".bss")
+        self.assertEqual([(c["object"], c["unit"]) for c in self._check({z: {71, 72}})["claims"]], [("lbl_9070", "c")])
+
+    def test_a_fold_makes_two_units_one_for_a_move(self):
+        """x, the last of a's .bss, is reached by b's 12 and c's 75, and b's static s (users 15 and 78, 60+ apart)
+        folds b+c: x moves to them."""
+        x, s = DataObject(0x9018, 8, "lbl_9018", ".bss"), DataObject(0x9020, 8, "lbl_9020", ".bss")
+        result = self._check({x: {12, 75}, s: {15, 78}, DataObject(0x9000, 8, "lbl_9000", ".bss"): {1}})
+        self.assertEqual([r["units"] for r in result["folds"]], [["b", "c"]])
+        self.assertEqual([(r["from"], r["start"], r["end"]) for r in result["moves"]], [("a", "0x7100009018", "0x7100009020")])
+
+
 class HeldStaticsTests(unittest.TestCase):
     def _code(self):
         """2-5 file-local callbacks only table T holds; record R (a global, its user 7 loads it from a slot) holds
