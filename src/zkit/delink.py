@@ -389,14 +389,15 @@ def write_object(machine: Machine, sections: list[tuple[str, int, bytes | int, i
 
 
 def write_objdiff(path: Path, units: list[dict], compiled: Path) -> Path:
-    """objdiff.json for delinked units: target = the delinked object, base = the compiled one."""
+    """objdiff.json for delinked units: target = the delinked object, base = the compiled one. A unit's source is
+    src/<unit>, as the build's own objdiff.json says (`build.write_objdiff`): `try` stages a copy under that name."""
     folder = path.parent.resolve()
     relative = lambda p: os.path.relpath(Path(p).resolve(), folder)
     rows = []
     for unit in units:
         stem = unit["unit"].rsplit(".", 1)[0]
         rows.append({"name": stem, "target_path": relative(unit["object"]),
-                     "base_path": relative(compiled / f"{stem}.o"), "metadata": {"source_path": unit["unit"]}})
+                     "base_path": relative(compiled / f"{stem}.o"), "metadata": {"source_path": f"src/{unit['unit']}"}})
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"min_version": "2.0.0", "build_target": False, "build_base": False, "units": rows},
                                indent=2) + "\n", encoding="utf-8")

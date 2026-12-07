@@ -267,5 +267,18 @@ class LabelLiteralTests(unittest.TestCase):
         self.assertIn("jump table entries differ: +0x4 -> f+0x10 vs f+0x14", other["rows"][0].get("note", ""), other)
 
 
+class ObjdiffTests(unittest.TestCase):
+    def test_a_delinked_unit_s_source_is_under_src_as_the_build_writes_it(self):
+        """`delink --objdiff` names each unit's source src/<unit>, the path the build's objdiff.json gives: `try`
+        stages a copy under the name the build compiles, so the two must agree."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            written = delink.write_objdiff(root / "objdiff.json", [{"unit": "game/a.cpp", "object": root / "orig/a.o"}],
+                                           root / "build")
+            row = json.loads(written.read_text(encoding="utf-8"))["units"][0]
+        self.assertEqual((row["name"], row["metadata"]["source_path"], row["base_path"]),
+                         ("game/a", "src/game/a.cpp", "build/game/a.o"))
+
+
 if __name__ == "__main__":
     unittest.main()
