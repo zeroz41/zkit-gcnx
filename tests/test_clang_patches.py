@@ -12,8 +12,8 @@ from unittest import mock
 from zkit import build
 
 # An official clang release folder (bin/clang++, or bin/clang++.exe with ZKIT_TEST_PATCH_RUNNER) that the
-# no-large-offset-merge and licm-cheap-copies rules have patches for, such as LLVM 22.1.8's, and what runs it when it
-# is a Windows program on another system (e.g. `wine`).
+# no-large-offset-merge, licm-cheap-copies and no-successor-update-merge rules have patches for, such as LLVM
+# 22.1.8's, and what runs it when it is a Windows program on another system (e.g. `wine`).
 PATCH_CLANG = os.environ.get("ZKIT_TEST_PATCH_CLANG")
 PATCH_RUNNER = os.environ.get("ZKIT_TEST_PATCH_RUNNER", "").split()
 # An official clang release folder (bin/clang++) the no-ctor-evaluation rule has a patch for, such as LLVM 19.1.7's
@@ -45,6 +45,23 @@ void touch_small(Item *it, Item *end, float scale) {
     for (; it != end; ++it)
         if (it->value != nullptr && !(*it->value * scale > 10000.0f))
             it->touch();
+}
+"""
+
+
+# A search of an array of pointers that stops at the first hit: stock clang 21+ folds the step to the next element,
+# in the block at the end of the loop, into the load at its top (a post-index load); searching only the load's own
+# block, as LLVM 20 and earlier did, leaves the step an add at the end of the loop.
+FIRST_HIT = """
+struct Entry;
+void *lookup(Entry *entry, const char *name);
+void use(void *data);
+void find_first(Entry **it, Entry **end, const char *name) {
+    for (; it != end; ++it)
+        if (void *data = lookup(*it, name)) {
+            use(data);
+            return;
+        }
 }
 """
 
@@ -334,6 +351,30 @@ class ClangPatchesTest(unittest.TestCase):
                     self.assertIsNotNone(copy, f"no patch for this {exe}")
                     self.assertIn("ldr s0, [x8] fmov s1, w21 fmul s0, s8, s0 fcmp s0, s1",
                                   code_asm([*PATCH_RUNNER, str(copy)], source))
+
+    @unittest.skipUnless(PATCH_CLANG, "set ZKIT_TEST_PATCH_CLANG to an official clang release folder the "
+                                      "no-successor-update-merge rule has a patch for (ZKIT_TEST_PATCH_RUNNER: e.g. "
+                                      "wine)")
+    def test_no_successor_update_merge_keeps_the_add_alone_and_after_other_rules(self):
+        exe = "clang++.exe" if PATCH_RUNNER else "clang++"
+        with tempfile.TemporaryDirectory() as temp:
+            clang = Path(temp) / "bin" / exe
+            clang.parent.mkdir()
+            shutil.copyfile(Path(PATCH_CLANG) / "bin" / exe, clang)
+            shutil.copymode(Path(PATCH_CLANG) / "bin" / exe, clang)
+            source = Path(temp) / "first.cpp"
+            source.write_text(FIRST_HIT, encoding="utf-8")
+            stock = code_asm([*PATCH_RUNNER, str(clang)], source)
+            self.assertIn("ldr x0, [x20], #8 mov x1, x21 bl", stock)
+            self.assertNotIn("add x20, x20, #8", stock)
+            for earlier in ([], ["no-large-offset-merge"], ["licm-cheap-copies"],
+                            ["no-large-offset-merge", "licm-cheap-copies"]):
+                with self.subTest(earlier=earlier):
+                    copy = build.patched_clang(clang, [], [*earlier, "no-successor-update-merge"])
+                    self.assertIsNotNone(copy, f"no patch for this {exe}")
+                    patched = code_asm([*PATCH_RUNNER, str(copy)], source)
+                    self.assertIn("ldr x0, [x20] mov x1, x21 bl", patched)
+                    self.assertIn("add x20, x20, #8 cmp x20, x19", patched)
 
     @unittest.skipUnless(OPTIMIZER_PATCH_CLANG, "set ZKIT_TEST_OPTIMIZER_PATCH_CLANG to an official clang release "
                                                 "folder the no-ctor-evaluation rule has a patch for")
