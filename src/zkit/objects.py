@@ -609,8 +609,10 @@ def save(project: Project, target: str, label: str = "saved") -> dict[str, Any]:
 
 
 def compare_saved(project: Project, target: str, label: str = "saved", rename: dict[str, str] | None = None,
-                  limit: int = 40) -> dict[str, Any]:
-    """Every built object against its saved copy: identical, changed (with what changed), new or gone."""
+                  limit: int | None = None) -> dict[str, Any]:
+    """Every built object against its saved copy: identical, changed (with what changed), new or gone.
+
+    The lists are complete unless a caller passes `limit`: a proof that objects are intended needs every one."""
     folder = _store(project, target) / re.sub(r"[^\w.-]", "_", label)
     if not (folder / "meta.json").is_file():
         raise ValueError(f"No saved objects named {label}: `zkit objects --save` first")
@@ -639,7 +641,8 @@ def compare_saved(project: Project, target: str, label: str = "saved", rename: d
         else:
             identical_count += 1
     return {"label": label, "saved": meta, "identical": identical_count, "changed": changed[:limit],
-            "changed_count": len(changed), "new": new[:limit], "gone": gone[:limit], "not_rebuilt": len(stale),
+            "changed_count": len(changed), "new": new[:limit], "new_count": len(new), "gone": gone[:limit],
+            "gone_count": len(gone), "not_rebuilt": len(stale),
             "ok": not changed and not gone,
             "limits": "Allocated sections, defined symbols and relocations with compiler-numbered locals compared by "
                       "place; debug and comment sections ignored. Objects not rebuilt since the copy are counted: "
