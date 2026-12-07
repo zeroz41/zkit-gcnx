@@ -232,6 +232,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--min", dest="minimum", type=float, default=0.85, help="similarity a twin needs (default 0.85)")
     c.add_argument("--families", action="store_true")
     c.add_argument("--limit", type=int, default=40, help="rows listed (0: all)")
+    c = add("params", help="Switch: functions whose original callers fill an argument register the compiled "
+                           "callers never fill and the original reads (a parameter the declaration lacks), or the "
+                           "reverse (one the original lacks)")
+    c.add_argument("--limit", type=int, default=40, help="rows listed (0: all)")
     c = add("objects", help="Prove a change kept the code: --save copies every built object, --compare (after the "
                             "build) checks each against its copy modulo intended renames")
     c.add_argument("--save", action="store_true")
@@ -861,6 +865,10 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
         data = twins.find(project, target, bridge.split_queries(" ".join(args.query)) if args.query else None,
                           args.unit, args.minimum, args.limit)
         return data, twins.text(data)
+    if command == "params":
+        from . import params
+        data = params.find(project, target, args.limit)
+        return data, params.text(data)
     if command == "misses":
         from . import misses
         if args.imports:
@@ -1290,7 +1298,7 @@ def _hook_agent() -> str:
 # Commands that read the working tree run in: a git worktree of the repo reads its own files. `unit` reads
 # splits.txt and symbols.txt, so inside a worktree it must not report the configured checkout's split state. `objects`
 # saves and compares the worktree's own built objects.
-TREE_COMMANDS = ("try", "probe", "sweep", "compiled", "permute", "misses", "unit", "objects")
+TREE_COMMANDS = ("try", "probe", "sweep", "compiled", "permute", "misses", "unit", "objects", "params")
 
 
 def _folders(paths: list[Path]) -> list[Path]:
