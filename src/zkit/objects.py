@@ -196,10 +196,19 @@ def _own_section_place(split: Elf, held: Symbol, at: int, built: Elf, own: Symbo
     """A split object's sized lbl_ in one .bss/.data and a compiled object's variable in a section of its own
     (`-fdata-sections`: `.bss._ZL5table`, or clang's merged-globals block `.bss..L_MergedGlobals` named only by
     its section symbol) of the same size, at the same offset into each: one variable, as objdiff judges it. The
-    splitter sizes a label up to the next object, so it may also hold the padding before a 16-byte-aligned one."""
+    splitter sizes a label up to the next object, so it may also hold the padding before a 16-byte-aligned one.
+    A split object's named variable (`_ZL5table+0x10`, a file static the symbols name) is the compiled variable
+    of that name in such a section (reached by its section symbol, `<.bss._ZL5table>+0x10`, or inside a
+    merged-globals block), at the same offset into each and of the same size."""
     home, alone = split.sections[held.section], built.sections[own.section]
-    return _unnamed(held) and held.kind != "section" and alone.name.startswith(home.name + ".") \
-        and 0 < alone.size <= held.size < alone.size + 16 and 0 <= at < alone.size and own.value + offset == at
+    if held.kind == "section" or not alone.name.startswith(home.name + "."):
+        return False
+    if _unnamed(held):
+        return 0 < alone.size <= held.size < alone.size + 16 and 0 <= at < alone.size and own.value + offset == at
+    name = _plain(held.name)
+    return any(s.section == own.section and s.kind == "object" and _plain(s.name) == name
+               and 0 < s.size <= held.size < s.size + 16 and own.value + offset - s.value == at
+               for s in built.symbols)
 
 
 def _names_at(elf: Elf, index: int, addend: int) -> set[str]:

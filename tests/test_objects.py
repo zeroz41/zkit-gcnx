@@ -184,6 +184,26 @@ class ObjectTests(unittest.TestCase):
         self.assertTrue(objects.function_diff(padded, built("s", 2, 1), "get")["exact"])   # label holds the padding
         self.assertFalse(objects.function_diff(padded, built("y", 1, 0), "get")["exact"])
 
+    def test_a_named_variable_is_the_compiled_one_of_that_name_in_its_own_section(self):
+        """The split object names a file static (`s_table+0x8` in its .bss); the compiled object reaches its
+        variable of that name through its own section's symbol (`<.bss.s_table>+0x8`) or inside a block of
+        several (clang's merged globals): one variable at the same offset into each. Another name, another
+        offset or another size is not."""
+        triple = TARGETS["aarch64"]
+        original = build(self.root, "named-o", "int s_table[4];\nint get(void) { return s_table[2]; }\n", triple)
+        own = ('static int {0}[{1}] __attribute__((section("{2}"), used));\n'
+               'static int s_before[2] __attribute__((section(".bss.block"), used));\n'
+               'int get(void) {{ return {0}[{3}]; }}\n')
+        built = lambda tag, name, count, index, section=".bss.s_table": build(
+            self.root, f"named-{tag}", own.format(name, count, section, index), triple)
+        same = objects.function_diff(original, built("s", "s_table", 4, 2), "get")
+        self.assertTrue(same["exact"], same)
+        block = objects.function_diff(original, built("b", "s_table", 4, 2, ".bss.block"), "get")
+        self.assertTrue(block["exact"], block)     # after s_before in the block: the name finds it
+        for tag, name, count, index in (("n", "s_other", 4, 2), ("i", "s_table", 4, 1), ("z", "s_table", 8, 2)):
+            diff = objects.function_diff(original, built(tag, name, count, index), "get")
+            self.assertTrue(diff["reloc_only"] and not diff["exact"], (tag, diff))
+
 
 
 class CandidateCommandTests(unittest.TestCase):
