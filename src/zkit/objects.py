@@ -501,30 +501,42 @@ def unit_diff(target_path: Path, base_path: Path, rename: dict[str, str] | None 
 
 # Identity: the same compiled program before and after a change that must not change code.
 
+def _section_keys(elf: Elf) -> list[str]:
+    """Each section's name, numbered from the second of a name on (`.text`, `.text#2`): CodeWarrior's deferred
+    inlines get a second `.text`, and keying by bare name would compare only the last one."""
+    seen: dict[str, int] = {}
+    keys = []
+    for section in elf.sections:
+        seen[section.name] = seen.get(section.name, 0) + 1
+        keys.append(section.name if seen[section.name] == 1 else f"{section.name}#{seen[section.name]}")
+    return keys
+
+
 def _sections(elf: Elf) -> dict[str, bytes | int]:
     out: dict[str, bytes | int] = {}
-    for section in elf.sections:
+    for section, key in zip(elf.sections, _section_keys(elf)):
         if not section.name or SKIP_SECTIONS.match(section.name) or section.type in (0, 2, 3):
             continue
-        out[section.name] = section.size if section.type == 8 else elf.data(section)
+        out[key] = section.size if section.type == 8 else elf.data(section)
     return out
 
 
 def _defined(elf: Elf, rename: dict[str, str]) -> dict[str, list[tuple]]:
     out: dict[str, list[tuple]] = {}
+    keys = _section_keys(elf)
     for symbol in elf.symbols:
         if not symbol.name or symbol.kind in ("section", "file") or _anonymous(symbol.name, symbol.bind):
             continue
         if not 0 < symbol.section < 0xFF00:
             continue  # undefined: matters only through relocations
-        where = elf.sections[symbol.section].name if symbol.section < len(elf.sections) else str(symbol.section)
+        where = keys[symbol.section] if symbol.section < len(keys) else str(symbol.section)
         out.setdefault(rename.get(symbol.name, symbol.name), []).append((where, symbol.value, symbol.size, symbol.bind))
     return out
 
 
 def _all_relocs(elf: Elf, rename: dict[str, str]) -> dict[str, list[tuple]]:
     out = {}
-    for section in elf.sections:
+    for section, key in zip(elf.sections, _section_keys(elf)):
         if not section.name or SKIP_SECTIONS.match(section.name) or section.type in (0, 2, 3, 4, 9):
             continue
         rows = []
@@ -532,7 +544,7 @@ def _all_relocs(elf: Elf, rename: dict[str, str]) -> dict[str, list[tuple]]:
             name = _symbol_name(elf, reloc.symbol)
             rows.append((reloc.offset, reloc.type, rename.get(name, name), reloc.addend))
         if rows:
-            out[section.name] = rows
+            out[key] = rows
     return out
 
 
