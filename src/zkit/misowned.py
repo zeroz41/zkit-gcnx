@@ -1331,6 +1331,10 @@ class Body:
                 self.new_at(j, hi)
                 j += 1
                 continue
+            if t == 'delete':
+                self.delete_at(j, hi)
+                j += 1
+                continue
             if t in KW:
                 j += 1
                 continue
@@ -1675,7 +1679,8 @@ class Body:
         path = False
         if p == ')' and nx not in ('->', '.'):     # `(T)this->x` casts the member, not `this`
             o = self.mt.get(j - 1)
-            if o is not None and self.type_group(o, j - 1) is not None:
+            ty = self.type_group(o, j - 1) if o is not None else None
+            if ty is not None and not (ty.base == self.cls and ty.depth == 1):   # `(Cls *)this` only drops const
                 path = True
         if p == '(' and j - 2 >= lo and toks[j - 2] == '>':
             # xxx_cast<T>(this)
@@ -1718,6 +1723,22 @@ class Body:
                 self.call_at[e] = Type(c.name, 0)
                 self.skip.add(k)
 
+    def delete_at(self, j, hi):
+        """delete p (or delete[] p): p's class's destructor is a callee, as new's constructor is."""
+        toks = self.toks
+        k = j + 1
+        if k + 1 < hi and toks[k] == '[' and toks[k + 1] == ']':
+            k += 2
+        e = k
+        while e < hi and toks[e] != ';':
+            e += 1
+        if e == k or not self.cpp:
+            return
+        ty = self.type_end(e - 1, k)
+        c = self.T.cls(ty.base, self.file, self.cls) if ty is not None and ty.depth else None
+        if c is not None:
+            self.add_callee(c.name + '::~' + c.name.rsplit('::', 1)[-1])
+
     def row(self):
         fd = self.fd
         return {'q': fd.q, 'name': fd.name, 'cls': fd.cls, 'file': fd.file, 'hdr': fd.hdr, 'static': fd.static,
@@ -1730,15 +1751,19 @@ class Body:
 # A config function named Cls::f (CodeWarrior-mangled f__<n>ClsF...) is in the wrong class when its body (outside
 # headers, not virtual) touches no field of Cls's hierarchy, under a quarter of its callers belong to that hierarchy,
 # its unit is not named after Cls, and nothing else explains the placement: the unit holds Cls's name or vtable
-# (HOME_UNIT), it constructs a Cls (SELF_FACTORY), it is a small function placed after its only callers
-# (INLINE_PLACEMENT, INLINE_TAIL), it passes or calls through this (THIS_USED), or the globals it uses are Cls's own
-# (OWN_GLOBAL). A cast of this keeps it debt; so does a function at the edge of its unit next to the class's home
-# unit (UNIT_BOUNDARY).
+# (HOME_UNIT), it constructs or deletes a Cls (SELF_FACTORY), it is a small function placed after its only callers
+# (INLINE_PLACEMENT, INLINE_TAIL), it passes or calls through this (THIS_USED), it uses nothing at all (NOTHING_USED:
+# an empty body has no other class to move to), it is static and every global and function it uses is a static
+# member of Cls (OWN_STATIC), or the globals it uses are Cls's own (OWN_GLOBAL). A cast of this keeps it debt unless
+# the body also passes or calls through this; so does a function at the edge of its unit next to the class's home
+# unit (UNIT_BOUNDARY). A member taken as a pointer to member
+# (`&Cls::f`, an action table) is called through Cls's hierarchy, so it is not judged.
 
 _OWNER_SYMBOL = re.compile(r"^(\S+) = (\S+):0x([0-9A-Fa-f]+);(?: // (.*))?$")
 _SPLIT_UNIT = re.compile(r"^(\S.*):\s*$")
 _SPLIT_RANGE = re.compile(r"^\s+(\S+)\s+start:0x([0-9A-Fa-f]+)\s+end:0x([0-9A-Fa-f]+)")
 _DATA_MEMBER = re.compile(r"^(\w+?)__(\d+)(\w+)$")
+_MEMBER_POINTER = re.compile(r"&\s*([A-Za-z_]\w*)\s*::\s*([A-Za-z_]\w*)\b(?!\s*::)")
 _OWNER_DEBT = ("OWNER_DEBT", "UNIT_BOUNDARY")
 
 
@@ -1758,12 +1783,6 @@ def _closure(start: str, graph) -> set[str]:
                 seen.add(y)
                 todo.append(y)
     return seen
-
-
-def _unit_source(path: str, unit: str) -> bool:
-    """Whether a source file is a unit's: `src/<unit>`, or a library's `<root>/<library>/src/<unit>` (the SDK's and
-    middleware's layout, whose units splits.txt names relative to the library's src/)."""
-    return path == "src/" + unit or path.endswith("/src/" + unit)
 
 
 def _named_after(cls: str, unit: str | None) -> bool:
@@ -1850,7 +1869,8 @@ def _misowned(rows: list[dict], bases: dict[str, set[str]], symbols_text: str,
         own_data = (f"{cls}__name", f"__vt__{len(cls)}{cls}")
         if any(n in unit_data.get(unit, ()) for n in own_data):
             return "HOME_UNIT"
-        if any("::" in c and c.rsplit("::", 1)[0] == cls and c.rsplit("::", 1)[1] == cls.rsplit("::", 1)[-1]
+        own = cls.rsplit("::", 1)[-1]
+        if any("::" in c and c.rsplit("::", 1)[0] == cls and c.rsplit("::", 1)[1] in (own, "~" + own)
                for c in r["callees"]):
             return "SELF_FACTORY"
         calls = caller_addresses(f"{cls}::{base}")
@@ -1860,14 +1880,19 @@ def _misowned(rows: list[dict], bases: dict[str, set[str]], symbols_text: str,
         if fs and i is not None and (fs[0][1] == a and i > 0 and units[i - 1][2] == home or
                                      fs[-1][1] == a and i + 1 < len(units) and units[i + 1][2] == home):
             return "UNIT_BOUNDARY"
-        if r["this_cast"]:
-            return "OWNER_DEBT"
         if not r["static"]:
             narrow, up = {cls} | _closure(cls, derived), {cls} | _closure(cls, bases)
             if any(re.search(rf"\b{re.escape(c)}\b", pt) for pt in r["this_args"] for c in narrow) or \
                     any("::" in c and c.rsplit("::", 1)[0] in up and not (body.get(c) or {}).get("static", False)
                         for c in r["callees"]):
                 return "THIS_USED"
+        if r["this_cast"]:
+            return "OWNER_DEBT"
+        if not (r["fields"] or r["globals"] or r["callees"] or r["this_args"]):
+            return "NOTHING_USED"
+        if r["static"] and not r["fields"] and \
+                all(u.startswith((cls + "::", cls + "__")) for u in (*r["globals"], *r["callees"])):
+            return "OWN_STATIC"
         if r["globals"]:
             homes = {home} | {u for u in ranges if _named_after(cls, u)} | \
                 {u for u, names in unit_data.items() if any(n in names for n in own_data)}
@@ -1884,7 +1909,7 @@ def _misowned(rows: list[dict], bases: dict[str, set[str]], symbols_text: str,
             continue
         q = f"{cls}::{base}"
         if len(every.get(q, ())) > 1:   # overloads: judge the body in the function's own unit (kept for later lookups)
-            own = [r for r in every[q] if _unit_source(r["file"], unit)]
+            own = [r for r in every[q] if r["file"] == "src/" + unit or r["file"].endswith("/src/" + unit)]
             if own:
                 body[q] = own[-1]
         r = body.get(q)
@@ -1938,11 +1963,13 @@ def misowned_members(texts: dict[str, str], pairs: Iterable[tuple[str, str]],
     tree = Tree({rel: text for rel, text in texts.items() if rel.endswith(SRC_EXT + HDR_EXT)})
     rows = [Body(tree, d).row() for d in tree.defs if not d.hdr]
     bases = {c.name: set(c.bases) for c in tree.classes.values()}
+    pointed = {f"{m[1]}::{m[2]}" for rel, text in texts.items() if rel.endswith(SRC_EXT + HDR_EXT)
+               for m in _MEMBER_POINTER.finditer(_strip(text))}
     found, stripped = set(), {}
     for symbols_text, splits_text in pairs:
         for r, cat, nth in _misowned(rows, bases, symbols_text, splits_text):
             rel, cls = r["file"], r["q"].rsplit("::", 1)[0]
-            if rel not in counted:
+            if rel not in counted or r["q"] in pointed and not r["static"]:
                 continue
             if rel not in stripped:
                 stripped[rel] = _strip(texts[rel])
