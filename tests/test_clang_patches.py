@@ -12,8 +12,8 @@ from unittest import mock
 from zkit import build
 
 # An official clang release folder (bin/clang++, or bin/clang++.exe with ZKIT_TEST_PATCH_RUNNER) that the
-# no-large-offset-merge, licm-cheap-copies and no-successor-update-merge rules have patches for, such as LLVM
-# 22.1.8's, and what runs it when it is a Windows program on another system (e.g. `wine`).
+# no-large-offset-merge, licm-cheap-copies, no-successor-update-merge and no-ubfm-narrowing rules have patches for,
+# such as LLVM 22.1.8's, and what runs it when it is a Windows program on another system (e.g. `wine`).
 PATCH_CLANG = os.environ.get("ZKIT_TEST_PATCH_CLANG")
 PATCH_RUNNER = os.environ.get("ZKIT_TEST_PATCH_RUNNER", "").split()
 # An official clang release folder (bin/clang++) the no-ctor-evaluation rule has a patch for, such as LLVM 19.1.7's
@@ -66,14 +66,32 @@ void find_first(Entry **it, Entry **end, const char *name) {
 """
 
 
+# The low 32 bits of a 64-bit value shifted right, and a byte loaded back from a 64-bit store (IR, compiled with the
+# optimizer off, which would forward it): LLVM 19 and earlier extract each with a 64-bit UBFM (`ubfx x0, x0, #10,
+# #22`); stock clang 20+ narrows both to the 32-bit shift (`lsr w0, w0, #10`), in the MI peephole and in the
+# load/store optimizer's store-to-load forwarding.
+LOW_HALF_SHIFT = """
+unsigned high_bits(unsigned long value) { return (unsigned)value >> 10; }
+"""
+STORE_RELOAD = """
+define i8 @reload(ptr %slot, i64 %value) {
+  %wide = getelementptr inbounds i64, ptr %slot, i64 1
+  store i64 %value, ptr %wide
+  %narrow = getelementptr inbounds i8, ptr %slot, i64 11
+  %byte = load i8, ptr %narrow
+  ret i8 %byte
+}
+"""
+
+
 def fake_patch(data: bytes, offset: int, new: bytes) -> dict:
     patched = data[:offset] + new + data[offset + len(new):]
     return {"sha256": hashlib.sha256(data).hexdigest(), "patched_sha256": hashlib.sha256(patched).hexdigest(),
             "edits": [{"offset": hex(offset), "old": data[offset:offset + len(new)].hex(), "new": new.hex()}]}
 
 
-def code_asm(cc: list[str], source: Path) -> str:
-    run = subprocess.run([*cc, "--target=aarch64-none-elf", "-O2", "-S", str(source), "-o", "-"], check=True,
+def code_asm(cc: list[str], source: Path, *flags: str) -> str:
+    run = subprocess.run([*cc, "--target=aarch64-none-elf", "-O2", *flags, "-S", str(source), "-o", "-"], check=True,
                          capture_output=True, text=True)
     return " ".join(" ".join(line.split("//")[0].split()) for line in run.stdout.splitlines()
                     if line.startswith("\t") and not line.lstrip().startswith("."))
@@ -375,6 +393,33 @@ class ClangPatchesTest(unittest.TestCase):
                     patched = code_asm([*PATCH_RUNNER, str(copy)], source)
                     self.assertIn("ldr x0, [x20] mov x1, x21 bl", patched)
                     self.assertIn("add x20, x20, #8 cmp x20, x19", patched)
+
+    @unittest.skipUnless(PATCH_CLANG, "set ZKIT_TEST_PATCH_CLANG to an official clang release folder the "
+                                      "no-ubfm-narrowing rule has a patch for (ZKIT_TEST_PATCH_RUNNER: e.g. wine)")
+    def test_no_ubfm_narrowing_keeps_the_64_bit_extract_alone_and_after_other_rules(self):
+        exe = "clang++.exe" if PATCH_RUNNER else "clang++"
+        with tempfile.TemporaryDirectory() as temp:
+            clang = Path(temp) / "bin" / exe
+            clang.parent.mkdir()
+            shutil.copyfile(Path(PATCH_CLANG) / "bin" / exe, clang)
+            shutil.copymode(Path(PATCH_CLANG) / "bin" / exe, clang)
+            shift, reload = Path(temp) / "shift.cpp", Path(temp) / "reload.ll"
+            shift.write_text(LOW_HALF_SHIFT, encoding="utf-8")
+            reload.write_text(STORE_RELOAD, encoding="utf-8")
+
+            def extracts(cc: Path) -> tuple[str, str]:
+                return (code_asm([*PATCH_RUNNER, str(cc)], shift),
+                        code_asm([*PATCH_RUNNER, str(cc)], reload, "-Xclang", "-disable-llvm-passes"))
+            shifted, reloaded = extracts(clang)
+            self.assertIn("lsr w0, w0, #10", shifted)          # the peephole's narrowing
+            self.assertIn("str x1, [x0, #8] lsr w0, w1, #24", reloaded)   # the forwarding's
+            for earlier in ([], ["no-large-offset-merge", "licm-cheap-copies", "no-successor-update-merge"]):
+                with self.subTest(earlier=earlier):
+                    copy = build.patched_clang(clang, [], [*earlier, "no-ubfm-narrowing"])
+                    self.assertIsNotNone(copy, f"no patch for this {exe}")
+                    shifted, reloaded = extracts(copy)
+                    self.assertIn("ubfx x0, x0, #10, #22", shifted)
+                    self.assertIn("str x1, [x0, #8] ubfx x0, x1, #24, #8", reloaded)
 
     @unittest.skipUnless(OPTIMIZER_PATCH_CLANG, "set ZKIT_TEST_OPTIMIZER_PATCH_CLANG to an official clang release "
                                                 "folder the no-ctor-evaluation rule has a patch for")
