@@ -1,0 +1,64 @@
+{
+  "about": [
+    "build.optimizer_patches rule `ctor-evaluation-stops-at-invariant-start`: GlobalOpt evaluating static constructors",
+    "as stock, except that the evaluator gives up on a constructor when it meets llvm.invariant.start. Stock GlobalOpt",
+    "hands a unit's static initializers (llvm.global_ctors, such as _GLOBAL__sub_I_*) to llvm::Evaluator",
+    "(llvm/lib/Transforms/Utils/Evaluator.cpp), which runs each at compile time and, when it gets through the whole",
+    "function, folds what it stores into the globals' initializers and drops the code. clang marks a `const` global",
+    "with a dynamic initializer constant after its initialization with a call to llvm.invariant.start; stock",
+    "Evaluator::EvaluateBlock steps over it (noting the global as invariant). A toolchain whose evaluator did not know",
+    "it fails the whole initializer function there, so every static initializer of a unit that also initializes such",
+    "a `const` object stays code that stores at startup, while a unit with only plain stores is still folded. No",
+    "option changes it, so the rule is a byte patch: in EvaluateBlock's invariant_start case, the test that returns",
+    "false (cannot evaluate) when the call's result has uses always takes that branch. It changes the optimizer",
+    "(build.optimizer), not the code generator. zkit applies a patch to a copy of the official binary whose SHA-256 is",
+    "the patch's `sha256`, checks each edit's `old` bytes first and the result against `patched_sha256`",
+    "(build.patched_clang). Offsets are file offsets; each `why` names the instruction (virtual address) it changes;",
+    "a macOS copy's ad hoc code signature gets the changed pages' hashes after the edits",
+    "(build.refresh_code_signature), so its `patched_sha256` is of the copy with them."
+  ],
+  "patches": [
+    {
+      "release": "LLVM 19.1.7 for Linux x86-64, LLVM-19.1.7-Linux-X64.tar.xz: bin/clang-19 (bin/clang and bin/clang++ link to it)",
+      "sha256": "c57e2928bc629e58da157867bb9af550edfc1195e7b003edfcfecd57faf2b71b",
+      "patched_sha256": "802554ae22ac71994612c50a267ebf419bf6ce74de0767f4b1d3e51bc546dcc9",
+      "function": "llvm::Evaluator::EvaluateBlock(BasicBlock::iterator, BasicBlock*&, bool&) at 0x7ee7e20 (symbol _ZN4llvm9Evaluator13EvaluateBlockENS_21ilist_iterator_w_bitsINS_12ilist_detail12node_optionsINS_11InstructionELb0ELb0EvLb1ENS_10BasicBlockEEELb0ELb0EEERPS5_Rb): its intrinsic case compares the ID with 0xb (assume), 0xc7 (invariant_start), 0x11a (pseudoprobe) and 0x13b (sideeffect); 0xc7's block first tests the call's use list (cmp qword [rbp-0x8], 0) and returns false at 0x7ee9a72 (xor eax, eax; ret) when it has uses",
+      "edits": [
+        {
+          "offset": "0x7ee75be",
+          "old": "0f85ae140000",
+          "new": "90e9ae140000",
+          "why": "0x7ee85be jne 0x7ee9a72 -> nop; jmp 0x7ee9a72: llvm.invariant.start always returns false (cannot evaluate)"
+        }
+      ]
+    },
+    {
+      "release": "LLVM 19.1.7 for Windows x86-64, clang+llvm-19.1.7-x86_64-pc-windows-msvc.tar.xz: bin/clang++.exe",
+      "sha256": "56ef1abd0df11a3b1b77822193e927c6345078c24511567ae10b3afd803d03a3",
+      "patched_sha256": "5fdad1e25a86e6b73f5a38eacf5cc7cf36f2bb8fd650b9e0a8848ffae14710f8",
+      "function": "llvm::Evaluator::EvaluateBlock (the binary has no symbols): the intrinsic case at 0x14078031a compares the ID with 0x119, 0xb (assume), 0xc7 (invariant_start), 0x11a (pseudoprobe) and 0x13b (sideeffect) as the Linux release's does; 0xc7's block tests the call's use list (cmp qword [rbx-0x8], 0) and jumps to 0x14077fca0 (xor ebp, ebp: the function's false return), where an unknown intrinsic's getVal failure also goes",
+      "edits": [
+        {
+          "offset": "0x77f740",
+          "old": "0f855af9ffff",
+          "new": "90e95af9ffff",
+          "why": "0x140780340 jne 0x14077fca0 -> nop; jmp 0x14077fca0: llvm.invariant.start always returns false (cannot evaluate)"
+        }
+      ]
+    },
+    {
+      "release": "LLVM 19.1.7 for macOS Arm64, LLVM-19.1.7-macOS-ARM64.tar.xz: bin/clang-19 (bin/clang and bin/clang++ link to it)",
+      "sha256": "572445ec045cc85b4d0948d30acaf9311d78b2731a68ba98bfc3e0cb9d011eb9",
+      "patched_sha256": "32e2857110964a44156bf52827e936553fc61489e3ba674076d3e0e20d66ece1",
+      "function": "llvm::Evaluator::EvaluateBlock(BasicBlock::iterator, BasicBlock*&, bool&) at 0x10341c17c (symbol __ZN4llvm9Evaluator13EvaluateBlockENS_21ilist_iterator_w_bitsINS_12ilist_detail12node_optionsINS_11InstructionELb0ELb0EvLb1ENS_10BasicBlockEEELb0ELb0EEERPS5_Rb): after cmp w22, #0xc7 (invariant_start) it loads the call's use list (ldur x8, [x21, #-0x8]) and returns false at 0x10341dbe0 (mov w0, #0) when it has uses",
+      "edits": [
+        {
+          "offset": "0x341cbbc",
+          "old": "288100b5",
+          "new": "09040014",
+          "why": "0x10341cbbc cbnz x8, 0x10341dbe0 -> b 0x10341dbe0: llvm.invariant.start always returns false (cannot evaluate)"
+        }
+      ]
+    }
+  ]
+}

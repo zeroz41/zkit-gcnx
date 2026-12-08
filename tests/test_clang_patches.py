@@ -17,8 +17,8 @@ from zkit import build
 # `wine`).
 PATCH_CLANG = os.environ.get("ZKIT_TEST_PATCH_CLANG")
 PATCH_RUNNER = os.environ.get("ZKIT_TEST_PATCH_RUNNER", "").split()
-# An official clang release folder (bin/clang++) the no-ctor-evaluation rule has a patch for, such as LLVM 19.1.7's
-# for Linux x86-64.
+# An official clang release folder (bin/clang++) the no-ctor-evaluation and ctor-evaluation-stops-at-invariant-start
+# rules have patches for, such as LLVM 19.1.7's for Linux x86-64.
 OPTIMIZER_PATCH_CLANG = os.environ.get("ZKIT_TEST_OPTIMIZER_PATCH_CLANG")
 
 # A field past 0x40000: stock clang 18+ adds the offset's high part to the base and loads with the low part as the
@@ -36,6 +36,16 @@ struct Counter { int value; Counter() : value(7) {} };
 Counter g_counter;
 """
 
+
+# Two units' static initializers: one only stores, the other also initializes a `const` object dynamically, which
+# clang marks constant from then on with llvm.invariant.start. Stock GlobalOpt runs both at compile time and folds
+# their stores; an evaluator that stops at llvm.invariant.start keeps the second unit's whole initializer as code.
+PLAIN_INIT = STATIC_INIT
+INVARIANT_INIT = STATIC_INIT + """
+struct Limit { int value; Limit(int v) : value(v) {} };
+const Limit g_limit(9);
+const Limit *limit() { return &g_limit; }
+"""
 
 # A float constant a loop compares with: stock clang 21+ hoists its `fmov s, w` (a COPY into an FP register) out of
 # the loop with the constant, keeping both live across the call; with copies counted as cheap, as SUBREG_TO_REG
@@ -634,6 +644,37 @@ class ClangPatchesTest(unittest.TestCase):
             self.assertNotIn("_GLOBAL__sub_I_", stock)
             self.assertIn("_GLOBAL__sub_I_", patched)   # kept: the store stays code
             self.assertIn("store i32 7", patched)
+
+    @unittest.skipUnless(OPTIMIZER_PATCH_CLANG, "set ZKIT_TEST_OPTIMIZER_PATCH_CLANG to an official clang release "
+                                                "folder the ctor-evaluation-stops-at-invariant-start rule has a "
+                                                "patch for")
+    def test_ctor_evaluation_stops_at_invariant_start_keeps_only_that_units_initializer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            clang = Path(temp) / "bin" / "clang++"
+            clang.parent.mkdir()
+            shutil.copyfile(Path(OPTIMIZER_PATCH_CLANG) / "bin" / "clang++", clang)
+            shutil.copymode(Path(OPTIMIZER_PATCH_CLANG) / "bin" / "clang++", clang)
+            copy = build.patched_clang(clang, [], ["ctor-evaluation-stops-at-invariant-start"],
+                                       "build.optimizer_patches")
+            self.assertIsNotNone(copy, "no patch for this clang++")
+
+            def ir(cc: Path, text: str) -> str:
+                source = Path(temp) / "init.cpp"
+                source.write_text(text, encoding="utf-8")
+                return subprocess.run([str(cc), "--target=aarch64-none-elf", "-O2", "-S", "-emit-llvm",
+                                       str(source), "-o", "-"], check=True, capture_output=True, text=True).stdout
+            for cc in (clang, copy):   # only stores: evaluated and folded, stock and patched
+                with self.subTest(clang=cc.name):
+                    plain = ir(cc, PLAIN_INIT)
+                    self.assertIn("global %struct.Counter { i32 7 }", plain)
+                    self.assertNotIn("_GLOBAL__sub_I_", plain)
+            stock, patched = ir(clang, INVARIANT_INIT), ir(copy, INVARIANT_INIT)
+            self.assertIn("global %struct.Counter { i32 7 }", stock)   # stock steps over llvm.invariant.start
+            self.assertNotIn("_GLOBAL__sub_I_", stock)
+            self.assertIn("_GLOBAL__sub_I_", patched)   # stopped there: every store of the unit stays code
+            self.assertIn("global %struct.Counter zeroinitializer", patched)
+            self.assertIn("store i32 7", patched)
+            self.assertIn("store i32 9", patched)
 
 
 if __name__ == "__main__":
