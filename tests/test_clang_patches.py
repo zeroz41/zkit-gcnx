@@ -140,6 +140,14 @@ int at_least_minus_one(int x) { return x > -1 ? x : -1; }
 int below_one(int x, int a, int b) { return x < 1 ? a : b; }
 """
 
+# A load pair of D registers whose values are stored among other stores: stock V1 gives the pair's second register
+# 0 cycles, so its store comes right after the load; with the load's latency it goes after the other stores.
+LOAD_PAIR = """
+struct Pair { double a, b; };
+struct Record { double a; long tag; double b; int count; };
+void copy(Record* r, const Pair* p) { r->a = p->a; r->tag = 0; r->b = p->b; r->count = 0; }
+"""
+
 
 def fake_patch(data: bytes, offset: int, new: bytes) -> dict:
     patched = data[:offset] + new + data[offset + len(new):]
@@ -622,6 +630,35 @@ class ClangPatchesTest(unittest.TestCase):
                 # x > -1 as x >= 0, tested with PL alone, GE after no-mi-pl-conditions
                 self.assertIn("cmp w0, #0 csinv w0, w0, wzr, " + ("ge" if earlier else "pl"), patched)
                 self.assertIn("cmp w0, #1 csel w0, w1, w2, lt", patched)     # x < 1 as before
+
+    @unittest.skipUnless(PATCH_CLANG, "set ZKIT_TEST_PATCH_CLANG to an official clang release folder the "
+                                      "v1-ldp-second-result-latency rule has a patch for (ZKIT_TEST_PATCH_RUNNER: e.g. "
+                                      "wine)")
+    def test_v1_ldp_second_result_latency_keeps_its_store_away_alone_and_after_other_rules(self):
+        exe = "clang++.exe" if PATCH_RUNNER else "clang++"
+        tune = ("-mcpu=cortex-a78c", "-mtune=cortex-x1")   # the Neoverse V1 model
+        with tempfile.TemporaryDirectory() as temp:
+            clang = Path(temp) / "bin" / exe
+            clang.parent.mkdir()
+            shutil.copyfile(Path(PATCH_CLANG) / "bin" / exe, clang)
+            shutil.copymode(Path(PATCH_CLANG) / "bin" / exe, clang)
+            source = Path(temp) / "pair.cpp"
+            source.write_text(LOAD_PAIR, encoding="utf-8")
+            stock = code_asm([*PATCH_RUNNER, str(clang)], source, *tune)
+            self.assertIn("ldp d0, d1, [x1] str xzr, [x0, #8] str d1, [x0, #16] str wzr, [x0, #24] str d0, [x0]",
+                          stock)                                          # d1's store right after the load
+            for earlier in ([], ["no-large-offset-merge", "licm-cheap-copies", "no-successor-update-merge",
+                                 "no-ubfm-narrowing", "no-mi-pl-conditions", "v1-width12-store-uops",
+                                 "no-vreg-use-remat", "no-fpr-int-stores", "ge-zero-for-gt-minus-one"]):
+                with self.subTest(earlier=earlier):
+                    copy = build.patched_clang(clang, [], [*earlier, "v1-ldp-second-result-latency"])
+                    self.assertIsNotNone(copy, f"no patch for this {exe}")
+                    patched = code_asm([*PATCH_RUNNER, str(copy)], source, *tune)
+                    self.assertIn("ldp d0, d1, [x1] str xzr, [x0, #8] str wzr, [x0, #24] str d0, [x0] "
+                                  "str d1, [x0, #16]", patched)                  # d1's store last, as d0's would be
+                    plain = build.patched_clang(clang, [], earlier) if earlier else clang
+                    self.assertEqual(code_asm([*PATCH_RUNNER, str(copy)], source),     # the default model's:
+                                     code_asm([*PATCH_RUNNER, str(plain)], source))   # as without the rule
 
     @unittest.skipUnless(OPTIMIZER_PATCH_CLANG, "set ZKIT_TEST_OPTIMIZER_PATCH_CLANG to an official clang release "
                                                 "folder the no-ctor-evaluation rule has a patch for")
