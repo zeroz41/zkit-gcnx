@@ -144,6 +144,55 @@ class AuditRegressions(unittest.TestCase):
                  for f in check(Project.load(self.manifest), "decomp", paths=["src/Call.cpp"])["findings"]}
         self.assertIn(("decomp-debt-added", "fn_80003030"), found)   # only another repository's target names it
 
+    def test_check_refuses_a_switch_symbols_name_at_two_addresses(self):
+        from zkit.bridge import check
+        from zkit.project import Project
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest["targets"]["nx"] = {"repository": "decomp", "module": "main", "platform": "switch",
+                                    "symbols": "config/nx.txt"}
+        manifest["targets"]["gc"] = dict(manifest["targets"]["t"], symbols="config/gc.txt")
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        project = Project.load(self.manifest)
+        line = "{} = .{}:0x{:08X}; // type:{} size:0x8 scope:{}\n"
+        base = (line.format("_ZN1A3runEv", "text", 0x100, "function", "global")
+                + line.format("_ZN1B4stepEv", "text", 0x200, "function", "weak")
+                + line.format("_ZN1B4stepEv", "text", 0x300, "function", "weak")      # already wrong at the base
+                + line.format("_GLOBAL__sub_I_a.cpp", "text", 0x400, "function", "local")
+                + line.format("_GLOBAL__sub_I_a.cpp", "text", 0x500, "function", "local"))  # two files' own
+        for rel in ("config/nx.txt", "config/gc.txt"):
+            (self.decomp / rel).write_text(base, encoding="utf-8")
+        self.git(self.decomp, "init", "-q")
+        self.git(self.decomp, "add", "-A")
+        self.git(self.decomp, "commit", "-qm", "base")
+        added = (line.format("_ZN1A3runEv", "text", 0x600, "function", "global")
+                 + line.format("_ZL5table", "bss", 0x700, "object", "global")
+                 + line.format("_ZL5table", "bss", 0x710, "object", "global")
+                 + line.format("_ZL4seed", "bss", 0x720, "object", "local")
+                 + line.format("_ZL4seed", "bss", 0x730, "object", "local"))
+        for rel in ("config/nx.txt", "config/gc.txt"):
+            (self.decomp / rel).write_text(base + added, encoding="utf-8")
+        self.git(self.decomp, "add", "-A")
+        data = check(project, "decomp", staged=True)
+        found = {(f["rule"], f.get("name")): f for f in data["findings"] if f["rule"].startswith("symbols-")}
+        self.assertEqual(set(found), {("symbols-duplicate-name", "_ZN1A3runEv"),
+                                      ("symbols-duplicate-name", "_ZL5table"),
+                                      ("symbols-duplicate-existing", "_ZN1B4stepEv")})
+        self.assertEqual(found[("symbols-duplicate-name", "_ZN1A3runEv")]["ref"], "config/nx.txt:6")
+        self.assertEqual(found[("symbols-duplicate-name", "_ZN1A3runEv")]["severity"], "error")
+        self.assertEqual(found[("symbols-duplicate-existing", "_ZN1B4stepEv")]["severity"], "info")
+        self.assertFalse(data["ok"])
+        # the duplicate made a name of its own (here a placeholder): the change passes
+        (self.decomp / "config/nx.txt").write_text(base + added.replace("_ZN1A3runEv", "fn_600").replace(
+            "_ZL5table = .bss:0x00000700; // type:object size:0x8 scope:global",
+            "_ZL5table = .bss:0x00000700; // type:object size:0x8 scope:local").replace(
+            "_ZL5table = .bss:0x00000710; // type:object size:0x8 scope:global",
+            "_ZL5table = .bss:0x00000710; // type:object size:0x8 scope:local"), encoding="utf-8")
+        self.git(self.decomp, "add", "-A")
+        data = check(project, "decomp", staged=True)
+        self.assertEqual([f["rule"] for f in data["findings"] if f["rule"].startswith("symbols-")],
+                         ["symbols-duplicate-existing"])
+        self.assertTrue(data["ok"])
+
     def test_check_reads_a_line_inside_a_block_comment_as_comment(self):
         from zkit.bridge import check
         (self.decomp / "src/Doc.cpp").write_text("/*\n  the results are undefined.\n*/\nundefined4 g;\n",

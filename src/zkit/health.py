@@ -240,6 +240,16 @@ def doctor(project: Project) -> dict:
             demangler = llvm_tool("llvm-cxxfilt") or shutil.which("c++filt")
             rows.append(_row("ok" if demangler else "warn", "demangler", demangler or "none: names stay mangled",
                              "zkit build --download   # fetches LLVM; or install llvm-cxxfilt or c++filt"))
+            symbols = project.file(repo, target["symbols"]) if target.get("symbols") else None
+            if symbols is not None and symbols.is_file():
+                from .gc import duplicate_names, symbol_lines
+                twice = sorted(duplicate_names(symbol_lines(symbols.read_text(encoding="utf-8", errors="replace"))))
+                rows.append(_row("warn" if twice else "ok", f"{name}: symbol names",
+                                 f"{len(twice)} global or weak name(s) at two or more addresses, the link places "
+                                 "each at one: " + ", ".join(twice[:4]) + (" ..." if len(twice) > 4 else "")
+                                 if twice else "every global or weak name at one address",
+                                 "name each address on its own evidence; `zkit check` lists them when the file "
+                                 "changes" if twice else ""))
         else:
             from .inspect_dol import _objdump
             tool = _objdump(project)

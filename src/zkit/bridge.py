@@ -1595,6 +1595,12 @@ CHECK_HELP = {
     "include-boundary": "an include crosses one of the repo's architecture rules (reason shown)",
     "constant-near-miss": "check `zkit asm` first: folded arithmetic or rounding can be the real cause; do not just "
                           "copy the value",
+    "symbols-duplicate-name": "a global or weak name at two addresses: the module has one definition of it, so the "
+                              "others are wrong labels and the link places a matched function at the wrong one; "
+                              "name each other address on its own evidence (its vtable, callers, the code it is) or "
+                              "give it its placeholder; an internal-linkage name (`_ZL`, a file's static) is "
+                              "scope:local",
+    "symbols-duplicate-existing": "the symbols already gave this name two addresses before the change: debt, not new",
 }
 
 
@@ -1785,6 +1791,7 @@ def check(project: Project, repo: str, base: str = "HEAD", paths: list[str] | No
                                      "rule": "citation-missing", "ref": f"{rel}:{definition.line + 1}",
                                      "name": definition.name,
                                      "message": f"new {tier}-tier function with no original address"})
+    findings += _symbol_findings(project, repo, changed, texts, base_commit, stats)
     if native and config.get("architecture", {}).get("rules"):
         findings += _include_findings(project, repo, changed, hunks, texts, stats)
     if native and target is not None:
@@ -1794,6 +1801,38 @@ def check(project: Project, repo: str, base: str = "HEAD", paths: list[str] | No
     return {"repo": repo, "base": base, "worktree": project.worktree(repo), "stats": dict(stats),
             "findings": findings, "ok": not any(f["severity"] == "error" for f in findings),
             "help": {rule: CHECK_HELP[rule] for rule in dict.fromkeys(f["rule"] for f in findings) if rule in CHECK_HELP}}
+
+
+def _symbol_findings(project: Project, repo: str, changed: dict, texts: dict, base_commit: str | None,
+                     stats) -> list[dict]:
+    """A changed Switch symbols file that gives a function or object name two addresses outside local scope
+    (`gc.duplicate_names`): an error where the change makes it so, debt where the base already did. A Switch link
+    places compiled code at the address its name has, so a matched function lands on the wrong label."""
+    from .gc import duplicate_names, symbol_lines
+    root = project.root(repo)
+    findings = []
+    seen = set()
+    for config in project.config.get("targets", {}).values():
+        rel = Path(config.get("symbols") or "").as_posix()
+        if config.get("repository") != repo or not config.get("symbols") or rel in seen or \
+                platform_name(config) != "switch" or rel not in changed or texts.get(rel) is None:
+            continue
+        seen.add(rel)
+        before: set[str] = set()
+        if base_commit and changed[rel] is not None:   # judged against the base, an untracked file has none
+            shown = _git_run(root, "show", f"{base_commit}:{rel}")
+            if not shown.returncode:
+                before = set(duplicate_names(symbol_lines(shown.stdout)))
+        for name, rows in sorted(duplicate_names(symbol_lines(texts[rel])).items(), key=lambda kv: kv[1][0][0]):
+            old = name in before
+            stats["duplicate_names_existing" if old else "duplicate_names"] += 1
+            places = ", ".join(f"{s.section}:0x{s.address:X} (line {n}, {s.scope})" for n, s in rows)
+            findings.append({"severity": "info" if old else "error",
+                             "rule": "symbols-duplicate-existing" if old else "symbols-duplicate-name",
+                             "ref": f"{rel}:{rows[1][0]}", "name": name,
+                             "message": f"{len(rows)} addresses carry this {rows[0][1].type} name: {places}",
+                             "line": name})
+    return findings
 
 
 def _include_findings(project: Project, repo: str, changed: dict, hunks: dict, texts: dict, stats) -> list[dict]:

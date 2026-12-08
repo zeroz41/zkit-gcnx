@@ -116,16 +116,33 @@ class Symbol(NamedTuple):  # a tuple: tens of thousands are built per process, a
 
 def read_symbols(path: Path) -> list[Symbol]:
     """A symbols.txt. Unknown attributes are ignored."""
+    return [symbol for _, symbol in symbol_lines(path.read_text(encoding="utf-8", errors="replace"))]
+
+
+def symbol_lines(text: str) -> list[tuple[int, Symbol]]:
+    """The symbols of a symbols.txt's text with their 1-based line numbers."""
     symbols = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for number, line in enumerate(text.splitlines(), 1):
         match = SYMBOL_LINE.match(line.strip())
         if not match:
             continue
         attrs = dict(part.split(":", 1) for part in match["attrs"].split() if ":" in part)
-        symbols.append(Symbol(match["name"], match["section"], int(match["address"], 16),
-                              attrs.get("type", "unknown"), int(attrs.get("size", "0"), 16),
-                              attrs.get("scope", "global"), attrs.get("data", "")))
+        symbols.append((number, Symbol(match["name"], match["section"], int(match["address"], 16),
+                                       attrs.get("type", "unknown"), int(attrs.get("size", "0"), 16),
+                                       attrs.get("scope", "global"), attrs.get("data", ""))))
     return symbols
+
+
+def duplicate_names(symbols: list[tuple[int, Symbol]]) -> dict[str, list[tuple[int, Symbol]]]:
+    """Function and object names a symbols file gives two or more addresses outside local scope. A linked module
+    holds one definition of a global name and one copy of a weak (COMDAT) one, so all but one of those addresses
+    carry a wrong name, and a link that places code by name puts the matched definition at the wrong one. A local
+    name is per file: two files' statics, or their static initializers, may share it."""
+    found: dict[str, list[tuple[int, Symbol]]] = {}
+    for number, symbol in symbols:
+        if symbol.scope != "local" and symbol.type in ("function", "object"):
+            found.setdefault(symbol.name, []).append((number, symbol))
+    return {name: rows for name, rows in found.items() if len({s.address for _, s in rows}) > 1}
 
 
 SPLIT_UNIT = re.compile(r"^(?P<unit>\S[^:]*):\s*(?P<attrs>.*)$")
