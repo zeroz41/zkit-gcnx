@@ -48,7 +48,7 @@ def _p(key: str, label: str, regex: str, group: str, blocks_port: bool = True, f
 _EXTERN_PATTERN = r'\bextern\s+"C"'
 _NEVER = r"(?!)"   # judged by a parser (PARSED) or over the whole tree (TREE_CHECKS), not by a pattern
 # Placeholder offsets in names; real words spelled in hex digits are names, not offsets.
-_HEX_OFFSET = (r"(?:0x)?(?!(?i:add|bad|bed|cab|dab|dad|ebb|fab|fad|fed|fee|ace|bee|cafe|face|fade|dead|deaf|beef|"
+_HEX_OFFSET = (r"(?:0x)?(?!(?i:acc|add|bad|bed|cab|dab|dad|ebb|fab|fad|fed|fee|ace|bee|cafe|face|fade|dead|deaf|beef|"
                r"babe|bead|cede|dace|abbe)\b)[0-9A-Fa-f]{1,4}\b")
 _BYTE_TYPE = r"(?:u8|s8|char|unsigned\s+char|signed\s+char|uint8_t|int8_t|byte|undefined1?)"
 _OPERAND = r"&?\s*[\w.\->]+(?:\s*\[[^\[\]\n]*\])?"   # p, &p->x, &table[i]

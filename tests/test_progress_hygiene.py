@@ -579,7 +579,7 @@ class QualityTests(unittest.TestCase):
                   "a[(u8 *)p + 4 ](); f(unk_30, m_c, field_96, obj->set_field_378, s.f3C);\n")
         found = quality.count(layout, catalog)
         self.assertEqual((found["raw_offset"], found["offset_cast"], found["offset_member"]), (3, 1, 5))
-        words = "m_face; unk_dead; m_bad; field_bead; (Vec *)(p + count); *(Vec *)(p + 0x10);"
+        words = "m_face; unk_dead; m_bad; field_bead; m_acc; (Vec *)(p + count); *(Vec *)(p + 0x10);"
         found = quality.count(words, catalog)   # hex-spelled words are names; a deref is a punned_deref
         self.assertEqual((found["offset_member"], found["offset_cast"], found["punned_deref"]), (0, 0, 1))
         self.assertEqual([f["text"] for f in quality.findings('load((saddr)"file.gvm", (u32)"x");', catalog)
