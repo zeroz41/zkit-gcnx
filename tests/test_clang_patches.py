@@ -109,6 +109,17 @@ void reset(Param* p) {
 }
 """
 
+KEPT_ARGUMENT = """
+extern "C" char* strcpy(char* to, const char* from);
+extern "C" char* strcat(char* to, const char* from);
+extern "C" unsigned long strlen(const char* s);
+struct Name { void* owner; char text[256]; int size; };
+Name name;
+const char* rename(const char* from) {
+    name.size = strlen(from); strcpy(name.text, from); strcat(name.text, ".txt"); name.size += 4; return name.text;
+}
+"""
+
 
 def fake_patch(data: bytes, offset: int, new: bytes) -> dict:
     patched = data[:offset] + new + data[offset + len(new):]
@@ -522,6 +533,29 @@ class ClangPatchesTest(unittest.TestCase):
                     plain = build.patched_clang(clang, [], earlier) if earlier else clang
                     self.assertEqual(code_asm([*PATCH_RUNNER, str(copy)], source),     # the default model's:
                                      code_asm([*PATCH_RUNNER, str(plain)], source))   # as without the rule
+
+    @unittest.skipUnless(PATCH_CLANG, "set ZKIT_TEST_PATCH_CLANG to an official clang release folder the "
+                                      "no-vreg-use-remat rule has a patch for (ZKIT_TEST_PATCH_RUNNER: e.g. wine)")
+    def test_no_vreg_use_remat_keeps_a_value_read_from_a_register_alone_and_after_other_rules(self):
+        exe = "clang++.exe" if PATCH_RUNNER else "clang++"
+        with tempfile.TemporaryDirectory() as temp:
+            clang = Path(temp) / "bin" / exe
+            clang.parent.mkdir()
+            shutil.copyfile(Path(PATCH_CLANG) / "bin" / exe, clang)
+            shutil.copymode(Path(PATCH_CLANG) / "bin" / exe, clang)
+            source = Path(temp) / "kept.cpp"
+            source.write_text(KEPT_ARGUMENT, encoding="utf-8")
+            stock = code_asm([*PATCH_RUNNER, str(clang)], source, "-fPIC")
+            # the address of name.text computed again for each use, also around strcpy (which returns it)
+            self.assertIn("add x0, x20, #8 add x19, x20, #8 bl strcpy add x0, x20, #8 bl strlen", stock)
+            for earlier in ([], ["no-large-offset-merge", "licm-cheap-copies", "no-successor-update-merge",
+                                 "no-ubfm-narrowing", "no-mi-pl-conditions", "v1-width12-store-uops"]):
+                with self.subTest(earlier=earlier):
+                    copy = build.patched_clang(clang, [], [*earlier, "no-vreg-use-remat"])
+                    self.assertIsNotNone(copy, f"no patch for this {exe}")
+                    patched = code_asm([*PATCH_RUNNER, str(copy)], source, "-fPIC")
+                    self.assertIn("add x20, x21, #8", patched)                   # computed once, kept in x20
+                    self.assertIn("mov x0, x20 bl strcpy bl strlen", patched)    # x0 kept across strcpy
 
     @unittest.skipUnless(OPTIMIZER_PATCH_CLANG, "set ZKIT_TEST_OPTIMIZER_PATCH_CLANG to an official clang release "
                                                 "folder the no-ctor-evaluation rule has a patch for")
