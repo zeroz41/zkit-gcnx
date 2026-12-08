@@ -285,12 +285,15 @@ def plugin_patches(name: str) -> list[dict[str, Any]]:
 def clang_patches(name: str) -> list[dict[str, Any]]:
     """build.clang_patches: zkit's rule `name` (clang_patches/<name>.json, `-` read as `_`), a change to a part of
     clang no plugin reaches, such as one code generation pass, as byte patches to official clang binaries, in
-    `plugin_patches`' form."""
+    `plugin_patches`' form. A patch may give `edits_as` (the `sha256` of another patch in the rule) for `edits`:
+    the same edits, for a binary another rule changed elsewhere first, without writing them out again."""
     table = PATCHES / f"{name.replace('-', '_')}.json"
     if not table.is_file():
         known = sorted(path.stem.replace("_", "-") for path in PATCHES.glob("*.json"))
         raise ValueError(f"build.clang_patches: no rule {name!r} (zkit has: {', '.join(known) or 'none'})")
-    return json.loads(table.read_text(encoding="utf-8"))["patches"]
+    patches = json.loads(table.read_text(encoding="utf-8"))["patches"]
+    edits = {patch["sha256"]: patch["edits"] for patch in patches if "edits" in patch}
+    return [patch if "edits" in patch else {**patch, "edits": edits[patch["edits_as"]]} for patch in patches]
 
 
 def header_patches(name: str) -> dict[str, Any]:

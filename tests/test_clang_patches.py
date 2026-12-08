@@ -99,6 +99,16 @@ int difference(unsigned a, unsigned b, int c, int d) { return (int)(a - b) < 0 ?
 int magnitude(int x) { return x < 0 ? -x : x; }
 """
 
+STORE_ORDER = """
+struct Entry { float scale; int count; int next; short state; long link; int flags; };
+void set(Entry* e, int n) { e->count = n * 3; e->scale = 1.0f; e->state = 1; e->flags = -1; e->next = -1; e->link = -1; }
+struct Param { int id; char name[32]; float volume; int kind; void* owner; short mode; char pack; };
+void reset(Param* p) {
+    p->id = 0; p->name[0] = 0; p->volume = 1.0f; p->kind = 0; p->mode = 0; p->pack = 0;
+    p->owner = reinterpret_cast<void*>(-1);
+}
+"""
+
 
 def fake_patch(data: bytes, offset: int, new: bytes) -> dict:
     patched = data[:offset] + new + data[offset + len(new):]
@@ -306,6 +316,18 @@ class ClangPatchesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no rule 'nope' \\(zkit has: .*no-large-offset-merge"):
                 build.patched_clang(clang, [], ["nope"])
 
+    def test_a_patch_may_take_another_patchs_edits(self):
+        edits = [{"offset": "0x10", "old": "1011", "new": "6690", "why": "a nop"}]
+        table = {"about": ["a rule"], "patches": [
+            {"release": "official", "sha256": "a" * 64, "patched_sha256": "b" * 64, "edits": edits},
+            {"release": "after another rule", "sha256": "c" * 64, "patched_sha256": "d" * 64, "edits_as": "a" * 64}]}
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(build, "PATCHES", Path(temp)):
+            (Path(temp) / "some_rule.json").write_text(json.dumps(table), encoding="utf-8")
+            first, second = build.clang_patches("some-rule")
+            self.assertEqual(first, table["patches"][0])
+            self.assertEqual(second["edits"], edits)
+            self.assertEqual((second["sha256"], second["patched_sha256"]), ("c" * 64, "d" * 64))
+
     def test_patched_clang_checks_the_binary_the_edits_and_the_result(self):
         data = bytes(range(256)) * 2
         with tempfile.TemporaryDirectory() as temp:
@@ -332,8 +354,12 @@ class ClangPatchesTest(unittest.TestCase):
                 name = table.stem.replace("_", "-")
                 content = json.loads(table.read_text(encoding="utf-8"))
                 self.assertTrue(content["about"])
-                patches = content["patches"]
-                self.assertEqual(build.clang_patches(name), patches)
+                written = {patch["sha256"]: patch["edits"] for patch in content["patches"] if "edits" in patch}
+                patches = build.clang_patches(name)
+                self.assertEqual(len(patches), len(content["patches"]))
+                for patch, made in zip(content["patches"], patches):
+                    self.assertNotEqual("edits" in patch, "edits_as" in patch)   # its own edits or another's
+                    self.assertEqual(made["edits"], written[patch.get("edits_as", patch["sha256"])])
                 self.assertEqual(len({patch["sha256"] for patch in patches}), len(patches))
                 for patch in patches:
                     self.assertTrue(patch["release"])
@@ -465,6 +491,37 @@ class ClangPatchesTest(unittest.TestCase):
                     self.assertIn("ccmp w0, #0, #0, eq csel w0, w3, w2, lt", patched)     # both_of: chain's SETLT
                     self.assertIn("sub w8, w0, w1 cmp w8, #0 csel w0, w2, w3, lt", patched)
                     self.assertIn("cmp w0, #0 cneg w0, w0, mi", patched)                  # magnitude: as before
+
+    @unittest.skipUnless(PATCH_CLANG, "set ZKIT_TEST_PATCH_CLANG to an official clang release folder the "
+                                      "v1-width12-store-uops rule has a patch for (ZKIT_TEST_PATCH_RUNNER: e.g. wine)")
+    def test_v1_width12_store_uops_orders_stores_alone_and_after_other_rules(self):
+        exe = "clang++.exe" if PATCH_RUNNER else "clang++"
+        tune = ("-mcpu=cortex-a78c", "-mtune=cortex-x1")   # the Neoverse V1 model
+        with tempfile.TemporaryDirectory() as temp:
+            clang = Path(temp) / "bin" / exe
+            clang.parent.mkdir()
+            shutil.copyfile(Path(PATCH_CLANG) / "bin" / exe, clang)
+            shutil.copymode(Path(PATCH_CLANG) / "bin" / exe, clang)
+            source = Path(temp) / "stores.cpp"
+            source.write_text(STORE_ORDER, encoding="utf-8")
+            stock = code_asm([*PATCH_RUNNER, str(clang)], source, *tune)
+            self.assertIn("mov w8, #1 add w9, w1, w1, lsl #1 strh w8, [x0, #12] mov w8, #1065353216 "
+                          "stp w8, w9, [x0]", stock)
+            self.assertIn("stur x8, [x0, #36] mov x8, #-1 strb wzr, [x0, #58] str x8, [x0, #48]", stock)
+            for earlier in ([], ["no-large-offset-merge", "licm-cheap-copies", "no-successor-update-merge",
+                                 "no-ubfm-narrowing", "no-mi-pl-conditions"]):
+                with self.subTest(earlier=earlier):
+                    copy = build.patched_clang(clang, [], [*earlier, "v1-width12-store-uops"])
+                    self.assertIsNotNone(copy, f"no patch for this {exe}")
+                    patched = code_asm([*PATCH_RUNNER, str(copy)], source, *tune)
+                    # set: width 12 alone, or the store counts alone, give `mov w8, #1065353216; add w9, ...`
+                    self.assertIn("add w8, w1, w1, lsl #1 mov w9, #1065353216 stp w9, w8, [x0] mov w8, #1 "
+                                  "strh w8, [x0, #12]", patched)
+                    self.assertIn("strh wzr, [x0, #56] strb wzr, [x0, #58] stur x8, [x0, #36] mov x8, #-1 "
+                                  "str x8, [x0, #48]", patched)                           # reset
+                    plain = build.patched_clang(clang, [], earlier) if earlier else clang
+                    self.assertEqual(code_asm([*PATCH_RUNNER, str(copy)], source),     # the default model's:
+                                     code_asm([*PATCH_RUNNER, str(plain)], source))   # as without the rule
 
     @unittest.skipUnless(OPTIMIZER_PATCH_CLANG, "set ZKIT_TEST_OPTIMIZER_PATCH_CLANG to an official clang release "
                                                 "folder the no-ctor-evaluation rule has a patch for")
