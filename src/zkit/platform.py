@@ -174,7 +174,8 @@ class Switch(Platform):
         return direct_calls(words, start) + tail_calls(words, start, start + size)
 
     def addresses(self, image, start: int, size: int, context: dict) -> list[tuple[int, int, str]]:
-        from .aarch64 import track_addresses
+        from .aarch64 import relative_references, track_addresses
+        from .nxdata import int32_reader
         try:
             words = image.words(start, size)
         except ValueError:
@@ -187,6 +188,8 @@ class Switch(Platform):
                 out.append((pc, address, kind))
             if kind == "load" and address in image.pointers:
                 out.append((pc, image.pointers[address], "addr"))
+        relative = relative_references(words, start, int32_reader(image), context.get("extent"))
+        out += [(pc, address, "addr") for pc, address in relative if self.in_image(image, address)]
         return out
 
     def indirect_calls(self, image, start: int, size: int) -> int:

@@ -36,7 +36,8 @@ from .platform import GameCube, Platform, for_target
 from .project import Project
 
 SCHEMA = 7
-CALLS_VERSION = 3  # bump when the decoding of calls/xrefs changes (3: a Switch GOT slot refers to what it holds)
+CALLS_VERSION = 4  # bump when the decoding of calls/xrefs changes (3: a Switch GOT slot refers to what it holds;
+#                    4: Switch relative lookup tables, bounded ones only: the index has no object sizes)
 TEXT_SUFFIXES = {".md", ".txt", ".c", ".h", ".cc", ".cpp", ".hpp", ".hh", ".inc", ".json", ".py",
                  ".s", ".cmake", ".toml", ".yaml", ".yml", ".lua", ".rs", ".cs", ".glsl", ".hlsl"}
 SKIP_DIRS = {"__pycache__", "node_modules"}

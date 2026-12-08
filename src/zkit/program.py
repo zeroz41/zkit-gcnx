@@ -195,10 +195,15 @@ class Program:
     def refs(self) -> dict[int, list[tuple[int, int, str]]]:
         """{function index: [(pc, address, kind)]} for addresses straight-line code forms."""
         if self._refs is None:
-            context = {"sda": self.sda}
+            context = {"sda": self.sda, "extent": self._extent}
             self._refs = {i: self.platform.addresses(self.image, f.address, f.size, context)
                           for i, f in enumerate(self.functions)}
         return self._refs
+
+    def _extent(self, address: int) -> int | None:
+        """The size of the object starting at an address, None where none does."""
+        found = self.object_at(address)
+        return found.size if found is not None and found.address == address else None
 
     @property
     def calls(self) -> dict[int, list[int]]:

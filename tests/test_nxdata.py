@@ -1158,3 +1158,151 @@ class PltTests(unittest.TestCase):
         module.image[end - 4:end] = (0xD503201F).to_bytes(4, "little")   # the last stub's br x17 is gone
         nx._plt(module)
         self.assertNotIn(".plt", module.tables)
+
+
+# A switch's lookup table of addresses, as clang (LLVM 19) emits it for position-independent code: int32 offsets
+# from the table's own address (`.Lswitch.table.*.rel`), read by `ldrsw` and added back to the table. b.s's static
+# is reached only through that table, and lies right after the strings in .rodata.
+RELATIVE = {
+    "a.s": """	.text
+	.globl	_Z5leveli
+	.p2align	2
+	.type	_Z5leveli,@function
+_Z5leveli:
+	.cfi_startproc
+	cmp	w0, #3
+	b.gt	.LBB0_2
+	adrp	x8, _ZZ5leveliE8s_levels
+	add	x8, x8, :lo12:_ZZ5leveliE8s_levels
+	ldr	w0, [x8, w0, sxtw #2]
+	ret
+.LBB0_2:
+	adrp	x0, .L.str
+	add	x0, x0, :lo12:.L.str
+	mov	w1, #4
+	b	_Z6reportPKci
+	.cfi_endproc
+	.size	_Z5leveli, .-_Z5leveli
+	.section	.rodata,"a",@progbits
+	.p2align	2, 0x0
+_ZZ5leveliE8s_levels:
+	.word	3, 5, 7, 9
+	.section	.rodata.str1.1,"aMS",@progbits,1
+.L.str:
+	.asciz	"C:/proj/src/game/a.cpp"
+""",
+    "b.s": """	.text
+	.globl	_Z4pickj
+	.p2align	2
+	.type	_Z4pickj,@function
+_Z4pickj:
+	.cfi_startproc
+	sub	w8, w0, #1
+	cmp	w8, #9
+	b.hs	.LBB0_3
+	mov	w9, #295
+	lsr	w9, w9, w8
+	tbz	w9, #0, .LBB0_3
+	adrp	x9, .Lswitch.table._Z4pickj.rel
+	add	x9, x9, :lo12:.Lswitch.table._Z4pickj.rel
+	ldrsw	x8, [x9, w8, uxtw #2]
+	add	x8, x9, x8
+	ldr	w0, [x8, #4]
+	b	_Z3usej
+.LBB0_3:
+	adrp	x0, .L.str
+	add	x0, x0, :lo12:.L.str
+	mov	w1, #12
+	b	_Z6reportPKci
+	.cfi_endproc
+	.size	_Z4pickj, .-_Z4pickj
+	.globl	_Z6weightj
+	.p2align	2
+	.type	_Z6weightj,@function
+_Z6weightj:
+	.cfi_startproc
+	cmp	w0, #5
+	b.ls	.LBB1_2
+	mov	x0, xzr
+	ret
+.LBB1_2:
+	adrp	x8, _ZZ6weightjE9s_weights
+	add	x8, x8, :lo12:_ZZ6weightjE9s_weights
+	ldrsw	x0, [x8, w0, uxtw #2]
+	ret
+	.cfi_endproc
+	.size	_Z6weightj, .-_Z6weightj
+	.section	.rodata,"a",@progbits
+	.p2align	2, 0x0
+_ZZ4pickjE7s_types:
+	.word	1, 16, 2, 17, 3, 19, 9, 18, 6, 20
+_ZZ6weightjE9s_weights:
+	.word	4, 1, 6, 2, 8, 3
+.Lswitch.table._Z4pickj.rel:
+	.word	_ZZ4pickjE7s_types-.Lswitch.table._Z4pickj.rel
+	.word	(_ZZ4pickjE7s_types-.Lswitch.table._Z4pickj.rel)+8
+	.word	(_ZZ4pickjE7s_types-.Lswitch.table._Z4pickj.rel)+16
+	.word	_ZZ4pickjE7s_types-.Lswitch.table._Z4pickj.rel
+	.word	_ZZ4pickjE7s_types-.Lswitch.table._Z4pickj.rel
+	.word	(_ZZ4pickjE7s_types-.Lswitch.table._Z4pickj.rel)+32
+	.word	_ZZ4pickjE7s_types-.Lswitch.table._Z4pickj.rel
+	.word	_ZZ4pickjE7s_types-.Lswitch.table._Z4pickj.rel
+	.word	(_ZZ4pickjE7s_types-.Lswitch.table._Z4pickj.rel)+24
+	.section	.rodata.str1.1,"aMS",@progbits,1
+.L.str:
+	.asciz	"C:/proj/src/game/b.cpp"
+""",
+}
+
+
+@unittest.skipUnless(CLANG and LLD, "needs clang++ and ld.lld to build an AArch64 module")
+class RelativeTableTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        root = Path(cls.temp.name)
+        for name, text in RELATIVE.items():
+            (root / name).write_text(text, encoding="utf-8")
+            subprocess.run([CLANG, "--target=aarch64-none-elf", "-c", str(root / name), "-o",
+                            str(root / name.replace(".s", ".o"))], check=True, capture_output=True)
+        link = [LLD, "-shared", "--no-relax", "--eh-frame-hdr", "--unresolved-symbols=ignore-all",
+                str(root / "a.o"), str(root / "b.o")]
+        subprocess.run([*link, "-o", str(root / "full.elf")], check=True, capture_output=True)
+        subprocess.run([*link, "--strip-all", "-o", str(root / "main.elf")], check=True, capture_output=True)
+        cls.at = {s.name: s for s in Elf.load(root / "full.elf").symbols}
+        cls.module = nx.load(root / "main.elf")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_a_relative_table_is_read_as_far_as_the_compare_bounds_its_index(self):
+        from zkit import aarch64
+        pick, weight = self.at["_Z4pickj"].value, self.at["_Z6weightj"].value
+        tables = aarch64.relative_tables(self.module.words(pick, 0x48), pick)
+        self.assertEqual([(table, count) for _, table, count in tables],
+                         [(self.at["_ZZ6weightjE9s_weights"].value + 24, 9)])     # cmp #9; b.hs: 9 entries
+        found = aarch64.relative_references(self.module.words(pick, 0x48), pick, nxdata.int32_reader(self.module))
+        types = self.at["_ZZ4pickjE7s_types"].value
+        self.assertEqual(sorted({a for _, a in found}), [types + k for k in (0, 8, 16, 24, 32)])
+        self.assertEqual(aarch64.relative_tables(self.module.words(weight, 0x18), weight), [])  # added to nothing
+        words = self.module.words(pick, 0x48)
+        words[1] = 0xD503201F                                 # nop for the cmp: the index is checked elsewhere
+        table = tables[0][1]
+        self.assertEqual([count for _, _, count in aarch64.relative_tables(words, pick)], [None])
+        reader = nxdata.int32_reader(self.module)
+        self.assertEqual(aarch64.relative_references(words, pick, reader), [])          # no size: not read
+        self.assertEqual({a for _, a in aarch64.relative_references(words, pick, reader, {table: 12}.get)},
+                         {types, types + 8, types + 16})       # read over the object's size
+
+    def test_the_static_a_relative_table_reaches_starts_an_object_and_is_its_readers_units(self):
+        types = self.at["_ZZ4pickjE7s_types"].value
+        found = {a: size for a, size, _ in nxdata.objects(self.module, self.module.functions())}
+        self.assertFalse([a for a, size in found.items() if a < types < a + size])   # what lies before it ends
+        self.assertEqual(found[types], 8)                     # at it; each element the table reaches is a start
+        program = _program(self.module)
+        self.assertEqual([program.functions[i].address for i in program.users()[program.object_at(types)]],
+                         [self.at["_Z4pickj"].value])
+        owners = [unit["unit"] for unit in units.propose(program)["units"] for row in unit["data"]
+                  if row["section"] == ".rodata" and row["start_key"] <= types < row["end_key"]]
+        self.assertEqual(owners, ["game/b.cpp"])

@@ -48,6 +48,8 @@ def objects(module, functions: Iterable[tuple[int, int]], sized: Iterable[tuple[
         index = bisect.bisect_right(bounds, address) - 1
         return segments[index] if index >= 0 and address < segments[index][1] else None
     whole: set[int] = set()                                   # addresses code forms or data points to
+    unbounded: list[tuple[list[int], int]] = []               # code reading a relative table no compare bounds
+    entry = int32_reader(module)
     widths: dict[int, set[int]] = collections.defaultdict(set)  # address -> widths code reads or writes it at
     for start, size in functions:
         try:
@@ -62,6 +64,10 @@ def objects(module, functions: Iterable[tuple[int, int]], sized: Iterable[tuple[
                 widths[r.target].add(LOADS[r.kind])
             elif r.kind == aarch64.LD_PREL_LO19:
                 widths[r.target].add(_literal_width(module.u32(r.offset)))
+        whole.update(address for _, address in aarch64.relative_references(words, start, entry)
+                     if segment(address))                    # a relative table's entries: addresses it holds
+        if any(count is None for _, _, count in aarch64.relative_tables(words, start)):
+            unbounded.append((words, start))
     whole.update(module.pointers.values())
     known = sorted({(a, s) for a, s in sized if s} | {(a, b - a) for a, b in module.tables.values() if b > a})
     known_starts = [a for a, _ in known]
@@ -70,8 +76,20 @@ def objects(module, functions: Iterable[tuple[int, int]], sized: Iterable[tuple[
     def member(address: int) -> bool:
         index = bisect.bisect_right(known_starts, address) - 1
         return index >= 0 and known[index][0] < address < known[index][0] + known[index][1]
-    starts = sorted({a for a in whole | set(widths) if segment(a) and not member(a)} | set(bounds)
-                    | set(known_starts) | linker)
+
+    def found_starts() -> list[int]:
+        return sorted({a for a in whole | set(widths) if segment(a) and not member(a)} | set(bounds)
+                      | set(known_starts) | linker)
+    starts = found_starts()
+
+    def extent(address: int) -> int | None:              # an unbounded table runs to the next start
+        index = bisect.bisect_left(starts, address)
+        return starts[index + 1] - address if index + 1 < len(starts) and starts[index] == address else None
+    if unbounded:
+        for words, start in unbounded:
+            whole.update(address for _, address in aarch64.relative_references(words, start, entry, extent)
+                         if segment(address))
+        starts = found_starts()
     taken = set(known_starts) | linker
     out = []
     for position, address in enumerate(starts):
@@ -87,6 +105,16 @@ def objects(module, functions: Iterable[tuple[int, int]], sized: Iterable[tuple[
             continue
         out.append((address, _own_size(module, address, stop - address, held[2], whole, widths), f".{held[2]}"))
     return out
+
+
+def int32_reader(module):
+    """A reader of the signed int32 a module holds at an address (None outside its loaded data)."""
+    def read(address: int) -> int | None:
+        try:
+            return int.from_bytes(module.read(address, 4), "little", signed=True)
+        except ValueError:
+            return None
+    return read
 
 
 def _unreferenced_strings(module, start: int, stop: int) -> list[tuple[int, int]]:

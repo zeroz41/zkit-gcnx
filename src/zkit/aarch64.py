@@ -259,6 +259,97 @@ def track_bases(words: list[int], start: int) -> dict[int, tuple[int, int, str]]
     return out
 
 
+RELATIVE_LIMIT = 1024     # entries read from a relative table at most
+
+
+def relative_tables(words: list[int], start: int) -> list[tuple[int, int, int | None]]:
+    """(pc, table, count) for each relative table the code reads: int32 entries holding offsets from the table's own
+    address, as clang emits a switch's lookup table of addresses in position-independent code (and a jump table).
+    The code forms the table's address (adrp + add), loads an entry sign-extended by a scaled index
+    (`ldrsw xA, [xT, wI, uxtw #2]`) and adds the table back (`add xD, xT, xA`): each entry plus the table is an
+    address the code reaches. `count` is the bound the index was checked against before (`cmp wI, #n` with a
+    conditional branch out: b.hi or b.ls n + 1 entries, b.hs or b.lo n), None when no compare bounds it (an
+    enumeration's names indexed by a value checked elsewhere). An entry not added back to the table is a plain
+    table of integers, not one."""
+    bases: dict[int, tuple[str, int]] = {}        # register: ("page", page) or ("base", address)
+    bounds: dict[int, int] = {}                   # register: entries a compare and a branch limit it to
+    loaded: dict[int, tuple] = {}                 # register: (pc, table register, table, count)
+    out: list[tuple[int, int, int]] = []
+    joins, limits = _Joins(words), _Joins(words)
+    compared: tuple[int, int] | None = None       # (register, immediate) of the compare just before
+    for index, word in enumerate(words):
+        bases = joins.enter(index, bases)
+        joins.leave(index, word, bases)
+        bounds = limits.enter(index, bounds)
+        if index in joins.dead or index in joins.sources:            # an entry loaded on another path is no
+            loaded.clear()                                              # longer known here
+        pc = start + index * 4
+        rd, rn, rm = word & 31, word >> 5 & 31, word >> 16 & 31
+        if compared is not None and word & 0xFF000010 == 0x54000000:   # b.cond after cmp #imm
+            count = {8: 1, 9: 1, 2: 0, 3: 0}.get(word & 0xF)            # hi/ls: n + 1 entries, hs/lo: n
+            if count is not None:
+                bounds[compared[0]] = compared[1] + count
+        limits.leave(index, word, bounds)
+        compared = None
+        if word & 0x7F80001F == 0x7100001F:                             # cmp (subs wzr/xzr, rn, #imm)
+            compared = (rn, (word >> 10 & 0xFFF) << (12 if word >> 22 & 1 else 0))
+            continue
+        if word & 0x9F000000 == 0x90000000:                             # adrp
+            imm = _sign(((word >> 5 & 0x7FFFF) << 2) | (word >> 29 & 3), 21) << 12
+            bases[rd] = ("page", (pc & ~0xFFF) + imm)
+            bounds.pop(rd, None)
+            loaded.pop(rd, None)
+            continue
+        if word & 0xFF800000 == 0x91000000 and rn in bases:             # add (immediate), 64 bit
+            imm = (word >> 10 & 0xFFF) << (12 if word >> 22 & 1 else 0)
+            bases[rd] = ("base", bases[rn][1] + imm)
+            bounds.pop(rd, None)
+            loaded.pop(rd, None)
+            continue
+        entry = None
+        if word & 0xFFE00C00 == 0xB8A00800 and word >> 12 & 1 and word >> 13 & 7 in (2, 3, 6, 7) and \
+                bases.get(rn, ("",))[0] == "base" and rd != rn:           # ldrsw xA, [xT, xI, lsl #2]
+            entry = (pc, rn, bases[rn][1], bounds.get(rm))
+        if word & 0xFFE0FC00 == 0x8B000000:                             # add xD, xN, xM (no shift)
+            for table, held in ((rn, rm), (rm, rn)):
+                pending = loaded.get(held)
+                if pending is not None and pending[1] == table and bases.get(table) == ("base", pending[2]):
+                    out.append((pending[0], pending[2], pending[3]))
+                    break
+        clobbered = range(19) if word & 0xFC000000 == 0x94000000 or word & 0xFFFFFC1F == 0xD63F0000 \
+            else written(word)                                          # bl / blr: the caller-saved registers
+        for register in clobbered:
+            bases.pop(register, None)
+            bounds.pop(register, None)
+            loaded.pop(register, None)
+            for other in [r for r, p in loaded.items() if p[1] == register]:
+                loaded.pop(other)
+        if entry is not None:
+            loaded[rd] = entry
+    return sorted(set(out))
+
+
+def relative_references(words: list[int], start: int, entry, extent=None) -> list[tuple[int, int]]:
+    """(pc, address) for each address a relative table the code reads holds (`relative_tables`), outside the
+    function itself (a jump table's cases are its own code). `entry(address)` reads the signed int32 at an address,
+    None where the image holds none; a table is read no further than that. A table no compare bounds runs over
+    `extent(table)` bytes (the object there, None: unknown, not read). A zero entry is padding after the table: an
+    entry holding the table itself."""
+    end = start + len(words) * 4
+    out = []
+    for pc, table, count in relative_tables(words, start):
+        if count is None:
+            size = extent(table) if extent is not None else None
+            count = size // 4 if size else 0
+        for k in range(min(count, RELATIVE_LIMIT)):
+            value = entry(table + 4 * k)
+            if value is None:
+                break
+            if value and not start <= table + value < end:
+                out.append((pc, table + value))
+    return out
+
+
 THIS = "this"
 
 
