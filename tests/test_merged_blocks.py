@@ -69,6 +69,26 @@ class MergedBlocksTests(unittest.TestCase):
             self.assertEqual(window[1], at["_Z9refresh_bl"])
             self.assertEqual(units.check(program, two)["splits"], [])
 
+    def test_the_next_files_start_in_a_unit_moves_the_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            at, program = module(Path(tmp))
+            text = [f.address for f in program.functions]
+            lo, hi, end = min(text), at["_Z9refresh_bl"], max(f.address + f.size for f in program.functions)
+            bss = (min(o.address for o in program.objects if o.section == ".bss"),
+                   max(o.address + o.size for o in program.objects if o.section == ".bss"))
+            cut = at["_Z6get_b1v"]                              # b's first functions and all its data in a's unit
+            off = [("a.cpp", ".text", lo, cut), ("b.cpp", ".text", cut, end), ("a.cpp", ".bss", *bss)]
+            found = units.check(program, off)
+            self.assertEqual(found["splits"], [])
+            base = int(program.platform.text(0), 16)
+            moves = {(m["unit"], m["from"], m["section"], int(m["start"], 16) - base, int(m["end"], 16) - base)
+                     for m in found["moves"]}
+            self.assertEqual(moves, {("b.cpp", "a.cpp", ".text", hi, cut), ("b.cpp", "a.cpp", ".bss", at["g_b"], bss[1])})
+            self.assertEqual(found["folds"], [])
+            right = [("a.cpp", ".text", lo, hi), ("b.cpp", ".text", hi, end),
+                     ("a.cpp", ".bss", bss[0], at["g_b"]), ("b.cpp", ".bss", at["g_b"], bss[1])]
+            self.assertEqual(units.check(program, right)["moves"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

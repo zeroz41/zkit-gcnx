@@ -346,14 +346,15 @@ def _merged_blocks(program: Program) -> list[tuple[list[DataObject], set[int]]]:
             for m in out]
 
 
-def _blocks_before_globals(program: Program, ev: Evidence, units: Units,
-                           unit_of: list) -> list[tuple[str, tuple[int, int, str]]]:
+def _blocks_before_globals(program: Program, ev: Evidence, units: Units, unit_of: list,
+                           detail: list | None = None) -> list[tuple[str, tuple[int, int, str]]]:
     """Switch, built -fPIC with default visibility (`got_globals`): clang merges a file's statics used together into
     one block (`_merged_blocks`) it creates after all the file's other globals, so in a section nothing the file
     defines follows its block. A global reached through the GOT (default visibility: never merged) after a block
     in one unit's range of that section is the next file's, and so is the code reaching the statics after it
     directly: the unit holds two files. [(unit, (first, last, why))]: the boundary lies after the block's last user,
-    at the latest before the first function of the unit reaching such a static."""
+    at the latest before the first function of the unit reaching such a static. `detail` gets, per row, the global
+    after the block and {function: the statics after it it reaches} for every function reaching them."""
     if program.platform.name != "switch" or not got_globals(program.cflags):
         return []
     blocks = _merged_blocks(program)
@@ -383,14 +384,63 @@ def _blocks_before_globals(program: Program, ev: Evidence, units: Units,
         if after is None:
             continue
         later = []
+        reach: dict[int, set[int]] = collections.defaultdict(set)
         while k < len(objects) and objects[k].section == after.section and units.at(objects[k].address) == held:
             later += [i for i in statics.get(objects[k].address, ()) if i > last and unit_of[i] == held]
+            for i in statics.get(objects[k].address, ()):
+                reach[i].add(objects[k].address)
             k += 1
         if not later:
             continue
+        if detail is not None:
+            detail.append((after, dict(reach)))
         out.append((held, (last + 1, min(later), f"{after.name} ({after.section}, reached through the GOT) follows "
                                                  f"the block of statics merged at {text(members[0].address)}")))
     return out
+
+
+def _block_moves(program: Program, ev: Evidence, units: Units, unit_of: list) -> list[dict[str, Any]]:
+    """Switch: a unit `_blocks_before_globals` finds holding two files, the second file's statics (after the global
+    following the first's block) reached by the next unit's code too, holds the start of the next unit's file: the
+    boundary is off, no file is missing. The next file's code starts at the unit's first function reaching those
+    statics (`_blocks_before_globals`' latest boundary) and runs on to the next unit (a file's code is one run), its
+    data at the global after the block, to the end of the unit's range there. [{unit, from, section, start, end, objects}]."""
+    detail: list = []
+    rows = _blocks_before_globals(program, ev, units, unit_of, detail)
+    text = program.platform.text
+    functions = program.functions
+    out = []
+    for (held, (_, first, _why)), (after, reach) in zip(rows, detail):
+        start = functions[first].address
+        code = next((r for r in units.ranges if r[2] == held and r[3] == ".text" and r[0] <= start < r[1]), None)
+        data = next((r for r in units.ranges
+                     if r[2] == held and r[3] == after.section and r[0] <= after.address < r[1]), None)
+        if code is None or data is None:
+            continue
+        k = bisect.bisect_left([f.address for f in functions], code[1])
+        following = unit_of[k] if k < len(functions) else None
+        if following is None or following == held or not any(unit_of[i] == following for i in reach):
+            continue
+        out.append({"unit": following, "from": held, "section": ".text", "start": text(start), "end": text(code[1]),
+                    "objects": k - first})
+        out.append({"unit": following, "from": held, "section": after.section, "start": text(after.address),
+                    "end": text(data[1]),
+                    "objects": sum(1 for o in program.objects if after.address <= o.address < data[1])})
+    return out
+
+
+def _moved(splits: list[tuple[str, str, int, int]], moves: list[dict[str, Any]], base: int
+           ) -> list[tuple[str, str, int, int]]:
+    """splits with each move's [start, end) cut off the edge of the `from` unit's range and given to `unit`."""
+    rows = list(splits)
+    for m in moves:
+        a, b = int(m["start"], 16) - base, int(m["end"], 16) - base
+        for n, (unit, section, lo, hi) in enumerate(rows):
+            if unit == m["from"] and section == m["section"] and lo <= a and b <= hi and (lo == a or hi == b):
+                rows[n] = (unit, section, b, hi) if lo == a else (unit, section, lo, a)
+                rows.append((m["unit"], section, a, b))
+                break
+    return [r for r in rows if r[2] < r[3]]
 
 
 def _formed_directly(program: Program, o: DataObject, fs) -> bool:
@@ -3194,6 +3244,11 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
     units = Units([(start, end, unit, section) for unit, section, start, end in splits])
     text = program.platform.text
     unit_of = [units.at(f.address) for f in program.functions]
+    block_moves = _block_moves(program, ev, units, unit_of)   # the rest is checked with these boundaries moved
+    if block_moves:
+        splits = _moved(splits, block_moves, int(text(0), 16))
+        units = Units([(start, end, unit, section) for unit, section, start, end in splits])
+        unit_of = [units.at(f.address) for f in program.functions]
     linker: collections.Counter = collections.Counter(unit_of[i] for i in linker_code(program))   # no unit's code
     linker.pop(None, None)
     folds: dict[tuple[str, str], list[str]] = collections.defaultdict(list)
@@ -3260,6 +3315,7 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
                         for pair, why in folds.items() if pair not in apart and pair not in named),
                        key=lambda r: -r["shared"])
     moves, reached = _static_moves(program, ev, units, unit_of, [r["units"] for r in fold_rows])
+    moves = block_moves + moves
     claimed = {c["address"] for c in claims}
     for o, unit, count in reached:                # a file's static in no unit, its users far apart in one unit
         if text(o.address) not in claimed and o.section not in LINKER_SECTIONS:
@@ -3281,6 +3337,7 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
                       "Claims are data in no unit that only one unit's code uses, and class tables in no unit whose "
                       "constructors are all in one unit. Linker code (a module's PLT stubs) is no unit's. "
                       "A move is a run of a file's statics at the edge of one unit's data that only another unit's "
-                      "code reaches, the folds applied: the boundary goes there. "
+                      "code reaches, the folds applied, or a file's code and data after another file's merged statics in one unit "
+                      "that the next unit's code reaches too: the boundary goes there. "
                       "A claim that crosses another unit's range is a fold or a "
                       "data-only unit instead; the link order decides."}
