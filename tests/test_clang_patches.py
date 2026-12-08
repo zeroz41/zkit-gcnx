@@ -12,8 +12,9 @@ from unittest import mock
 from zkit import build
 
 # An official clang release folder (bin/clang++, or bin/clang++.exe with ZKIT_TEST_PATCH_RUNNER) that the
-# no-large-offset-merge, licm-cheap-copies, no-successor-update-merge and no-ubfm-narrowing rules have patches for,
-# such as LLVM 22.1.8's, and what runs it when it is a Windows program on another system (e.g. `wine`).
+# no-large-offset-merge, licm-cheap-copies, no-successor-update-merge, no-ubfm-narrowing and no-mi-pl-conditions rules
+# have patches for, such as LLVM 22.1.8's, and what runs it when it is a Windows program on another system (e.g.
+# `wine`).
 PATCH_CLANG = os.environ.get("ZKIT_TEST_PATCH_CLANG")
 PATCH_RUNNER = os.environ.get("ZKIT_TEST_PATCH_RUNNER", "").split()
 # An official clang release folder (bin/clang++) the no-ctor-evaluation rule has a patch for, such as LLVM 19.1.7's
@@ -81,6 +82,21 @@ define i8 @reload(ptr %slot, i64 %value) {
   %byte = load i8, ptr %narrow
   ret i8 %byte
 }
+"""
+
+
+# Tests of a value's sign: stock clang 22 tests `x < 0` against zero with MI (and its inverse with PL), which read
+# only the N flag, in a select's or a set's compare (getAArch64Cmp: pick, either) and in a chain of conditional
+# compares (emitConjunctionRec: any_of, both_of), and with the V flag unread folds the compare of a difference into
+# the subtraction; LLVM 21 and earlier test LT and GE after `cmp w, #0` and keep the subtraction. An absolute value
+# (magnitude) tests MI in both.
+SIGN_TESTS = """
+int pick(int x, int a, int b) { return x < 0 ? a : b; }
+int either(int x, int y) { return x < 0 || y == 5; }
+int any_of(int x, int y, int a, int b) { return (x < 0 || y == 5) ? a : b; }
+int both_of(int x, int y, int a, int b) { return (y == 5 && x < 0) ? b : a; }
+int difference(unsigned a, unsigned b, int c, int d) { return (int)(a - b) < 0 ? c : d; }
+int magnitude(int x) { return x < 0 ? -x : x; }
 """
 
 
@@ -420,6 +436,35 @@ class ClangPatchesTest(unittest.TestCase):
                     shifted, reloaded = extracts(copy)
                     self.assertIn("ubfx x0, x0, #10, #22", shifted)
                     self.assertIn("str x1, [x0, #8] ubfx x0, x1, #24, #8", reloaded)
+
+    @unittest.skipUnless(PATCH_CLANG, "set ZKIT_TEST_PATCH_CLANG to an official clang release folder the "
+                                      "no-mi-pl-conditions rule has a patch for (ZKIT_TEST_PATCH_RUNNER: e.g. wine)")
+    def test_no_mi_pl_conditions_tests_the_sign_with_lt_and_ge_alone_and_after_other_rules(self):
+        exe = "clang++.exe" if PATCH_RUNNER else "clang++"
+        with tempfile.TemporaryDirectory() as temp:
+            clang = Path(temp) / "bin" / exe
+            clang.parent.mkdir()
+            shutil.copyfile(Path(PATCH_CLANG) / "bin" / exe, clang)
+            shutil.copymode(Path(PATCH_CLANG) / "bin" / exe, clang)
+            source = Path(temp) / "sign.cpp"
+            source.write_text(SIGN_TESTS, encoding="utf-8")
+            stock = code_asm([*PATCH_RUNNER, str(clang)], source)
+            for code in ("cmp w0, #0 csel w0, w1, w2, mi", "cmp w0, #0 ccmp w1, #5, #4, pl",
+                         "ccmp w0, #0, #8, ne csel w0, w2, w3, mi", "ccmp w0, #0, #0, eq csel w0, w3, w2, mi",
+                         "cmp w0, w1 csel w0, w2, w3, mi", "cmp w0, #0 cneg w0, w0, mi"):
+                self.assertIn(code, stock)
+            for earlier in ([], ["no-large-offset-merge", "licm-cheap-copies", "no-successor-update-merge",
+                                 "no-ubfm-narrowing"]):
+                with self.subTest(earlier=earlier):
+                    copy = build.patched_clang(clang, [], [*earlier, "no-mi-pl-conditions"])
+                    self.assertIsNotNone(copy, f"no patch for this {exe}")
+                    patched = code_asm([*PATCH_RUNNER, str(copy)], source)
+                    self.assertIn("cmp w0, #0 csel w0, w1, w2, lt", patched)              # pick: SETLT
+                    self.assertIn("cmp w0, #0 ccmp w1, #5, #4, ge", patched)              # either: SETGE
+                    self.assertIn("ccmp w0, #0, #8, ne csel w0, w2, w3, lt", patched)     # any_of: chain's SETGE
+                    self.assertIn("ccmp w0, #0, #0, eq csel w0, w3, w2, lt", patched)     # both_of: chain's SETLT
+                    self.assertIn("sub w8, w0, w1 cmp w8, #0 csel w0, w2, w3, lt", patched)
+                    self.assertIn("cmp w0, #0 cneg w0, w0, mi", patched)                  # magnitude: as before
 
     @unittest.skipUnless(OPTIMIZER_PATCH_CLANG, "set ZKIT_TEST_OPTIMIZER_PATCH_CLANG to an official clang release "
                                                 "folder the no-ctor-evaluation rule has a patch for")
