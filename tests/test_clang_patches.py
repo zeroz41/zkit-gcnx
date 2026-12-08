@@ -120,6 +120,16 @@ const char* rename(const char* from) {
 }
 """
 
+CONVERTED_STORES = """
+void store_short(short* to, float from) { *to = (short)from; }
+void store_int(int* to, float from) { to[1] = (int)from; }
+"""
+
+MINUS_ONE_COMPARES = """
+int at_least_minus_one(int x) { return x > -1 ? x : -1; }
+int below_one(int x, int a, int b) { return x < 1 ? a : b; }
+"""
+
 
 def fake_patch(data: bytes, offset: int, new: bytes) -> dict:
     patched = data[:offset] + new + data[offset + len(new):]
@@ -556,6 +566,52 @@ class ClangPatchesTest(unittest.TestCase):
                     patched = code_asm([*PATCH_RUNNER, str(copy)], source, "-fPIC")
                     self.assertIn("add x20, x21, #8", patched)                   # computed once, kept in x20
                     self.assertIn("mov x0, x20 bl strcpy bl strlen", patched)    # x0 kept across strcpy
+
+    def rule_asm(self, rule: str, earlier_rules: list[str], code: str) -> tuple[str, list[tuple[list[str], str]]]:
+        """`code` compiled by the official clang of PATCH_CLANG and by its copies with `rule` alone and after
+        `earlier_rules`."""
+        exe = "clang++.exe" if PATCH_RUNNER else "clang++"
+        with tempfile.TemporaryDirectory() as temp:
+            clang = Path(temp) / "bin" / exe
+            clang.parent.mkdir()
+            shutil.copyfile(Path(PATCH_CLANG) / "bin" / exe, clang)
+            shutil.copymode(Path(PATCH_CLANG) / "bin" / exe, clang)
+            source = Path(temp) / "code.cpp"
+            source.write_text(code, encoding="utf-8")
+            stock = code_asm([*PATCH_RUNNER, str(clang)], source)
+            made = []
+            for earlier in ([], earlier_rules):
+                copy = build.patched_clang(clang, [], [*earlier, rule])
+                self.assertIsNotNone(copy, f"no patch for this {exe} after {earlier}")
+                made.append((earlier, code_asm([*PATCH_RUNNER, str(copy)], source)))
+            return stock, made
+
+    @unittest.skipUnless(PATCH_CLANG, "set ZKIT_TEST_PATCH_CLANG to an official clang release folder the "
+                                      "no-fpr-int-stores rule has a patch for (ZKIT_TEST_PATCH_RUNNER: e.g. wine)")
+    def test_no_fpr_int_stores_converts_in_a_general_register_alone_and_after_other_rules(self):
+        stock, made = self.rule_asm("no-fpr-int-stores", [
+            "no-large-offset-merge", "licm-cheap-copies", "no-successor-update-merge", "no-ubfm-narrowing",
+            "no-mi-pl-conditions", "v1-width12-store-uops", "no-vreg-use-remat"], CONVERTED_STORES)
+        self.assertIn("fcvtzs s0, s0 str h0, [x0] ret fcvtzs s0, s0 str s0, [x0, #4]", stock)   # in s0
+        for earlier, patched in made:
+            with self.subTest(earlier=earlier):
+                self.assertIn("fcvtzs w8, s0 strh w8, [x0] ret fcvtzs w8, s0 str w8, [x0, #4]", patched)
+
+    @unittest.skipUnless(PATCH_CLANG, "set ZKIT_TEST_PATCH_CLANG to an official clang release folder the "
+                                      "ge-zero-for-gt-minus-one rule has a patch for (ZKIT_TEST_PATCH_RUNNER: e.g. "
+                                      "wine)")
+    def test_ge_zero_for_gt_minus_one_compares_with_zero_alone_and_after_other_rules(self):
+        stock, made = self.rule_asm("ge-zero-for-gt-minus-one", [
+            "no-large-offset-merge", "licm-cheap-copies", "no-successor-update-merge", "no-ubfm-narrowing",
+            "no-mi-pl-conditions", "v1-width12-store-uops", "no-vreg-use-remat", "no-fpr-int-stores"],
+            MINUS_ONE_COMPARES)
+        self.assertIn("cmn w0, #1 csinv w0, w0, wzr, gt", stock)
+        self.assertIn("cmp w0, #1 csel w0, w1, w2, lt", stock)
+        for earlier, patched in made:
+            with self.subTest(earlier=earlier):
+                # x > -1 as x >= 0, tested with PL alone, GE after no-mi-pl-conditions
+                self.assertIn("cmp w0, #0 csinv w0, w0, wzr, " + ("ge" if earlier else "pl"), patched)
+                self.assertIn("cmp w0, #1 csel w0, w1, w2, lt", patched)     # x < 1 as before
 
     @unittest.skipUnless(OPTIMIZER_PATCH_CLANG, "set ZKIT_TEST_OPTIMIZER_PATCH_CLANG to an official clang release "
                                                 "folder the no-ctor-evaluation rule has a patch for")
