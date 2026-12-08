@@ -559,6 +559,7 @@ class _Source:
         self._prototypes: list = []
         self._matches: dict[tuple[str, str], list[re.Match]] = {}
         self._typed: list | None = None   # see typed_casts()
+        self.virtuals: Virtuals | None = None   # the tree's classes, for void_values(); None: this file's only
 
     @property
     def code(self) -> str:
@@ -1268,11 +1269,12 @@ def _declaration_start(code: str, at: int) -> int:
 _CONST_VOID = re.compile(r"\bconst\s+void\s*\*\s*(?:const\s+)?$")   # a read-only buffer of any type
 
 
-def void_values(source: _Source) -> list[tuple[int, str]]:
+def void_values(source: _Source, virtuals: "Virtuals | None" = None) -> list[tuple[int, str]]:
     """(line, declaration) of each `void *` parameter or local, once, that its function casts to a pointer to some
     other type (not a byte or void pointer): the variable has that type. `const void *` stays, a read-only buffer of
-    any type."""
-    seen, code, callbacks = {}, source.code, None
+    any type. So do a callback's parameters and an override's: a base class's virtual declares that parameter
+    `void *` (judged on this file's classes and those of `virtuals`, the tree's), so its overrides cannot choose."""
+    seen, code, callbacks, own = {}, source.code, None, None
     for c in typed_casts(source):
         if c.declared == "void" and c.declared_depth == 1 and not c.address and not c.member and c.depth \
                 and c.cast not in _BYTE_TYPES and c.declared_at >= 0 and c.declared_at not in seen \
@@ -1280,9 +1282,148 @@ def void_values(source: _Source) -> list[tuple[int, str]]:
             if callbacks is None:
                 values = _values(code)
                 callbacks = [d.parens for d in source.defs if d.span[1] > d.span[0] and _passed_as_value(d.name, values)]
-            if not any(start < c.declared_at < stop for start, stop in callbacks):
-                seen[c.declared_at] = f"void *{c.name}"
+            if any(start < c.declared_at < stop for start, stop in callbacks):
+                continue
+            owner = next((d for d in source.defs if d.span[1] > d.span[0] and d.parens[0] < c.declared_at < d.parens[1]),
+                         None)
+            if owner is not None and "::" in owner.qualified:
+                own = own or Virtuals({"": source.text})
+                klass, method = owner.qualified.rsplit("::", 1)
+                index = _top_level_commas(code[owner.parens[0] + 1:c.declared_at])
+                if own.fixed(klass, method, index) or (virtuals is not None and virtuals.fixed(klass, method, index)):
+                    continue
+            seen[c.declared_at] = f"void *{c.name}"
     return [(source.line(at), text) for at, text in sorted(seen.items())]
+
+
+def _top_level_commas(text: str) -> int:
+    """How many commas `text` has outside parentheses, brackets and angle brackets: the index of the parameter it
+    leads up to."""
+    depth, count = 0, 0
+    for char in text:
+        if char in "(<[":
+            depth += 1
+        elif char in ")>]" and depth:
+            depth -= 1
+        elif char == "," and not depth:
+            count += 1
+    return count
+
+
+def _top_level_split(text: str) -> list[str]:
+    """`text` split at the commas outside parentheses, brackets and angle brackets."""
+    parts, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        if char in "(<[":
+            depth += 1
+        elif char in ")>]" and depth:
+            depth -= 1
+        elif char == "," and not depth:
+            parts.append(text[start:index])
+            start = index + 1
+    return parts + [text[start:]]
+
+
+_VOID_PARAM = re.compile(r"\s*(?:volatile\s+)?void\s*\*\s*(?:const\b\s*)?(?:[A-Za-z_]\w*)?\s*(?:=.*)?", re.S)
+_TEMPLATE_ARGS = re.compile(r"<[^<>]*>")
+_PURE = re.compile(r"(\)\s*(?:(?:const|volatile|noexcept|override|final)\b\s*|&{1,2}\s*)*)(=\s*0)(?=\s*;)")
+
+
+def _bare_type(name: str) -> str:
+    """A class name as written without template arguments, a leading `::` or surrounding space."""
+    name = name.strip()
+    while "<" in name and _TEMPLATE_ARGS.search(name):
+        name = _TEMPLATE_ARGS.sub("", name)
+    return re.sub(r"\s+", "", name).lstrip(":")
+
+
+@dataclass(frozen=True)
+class _Member:
+    virtual: bool                # declared `virtual`
+    override: bool               # declared `override` or `final`
+    voids: frozenset[int]        # indexes of its `void *` parameters
+
+
+class Virtuals:
+    """The classes some texts declare (name with its namespaces and outer classes, its bases as written) and the
+    member functions each declares in its body: whether `virtual`, `override` or `final`, and which parameters are
+    `void *`. Read on first use, from a {path: text} mapping or a function giving one."""
+
+    def __init__(self, texts):
+        self._texts = texts
+        self._classes: dict[str, list[str]] | None = None
+        self._members: dict[str, dict[str, list[_Member]]] = collections.defaultdict(dict)
+
+    def _load(self) -> None:
+        from .cxx import blank, scan
+        self._classes = {}
+        texts = self._texts() if callable(self._texts) else self._texts
+        for text in (texts.values() if hasattr(texts, "values") else (t for _, t in texts)):
+            if "(" not in text or not ("class" in text or "struct" in text):
+                continue
+            # a pure virtual's `= 0` blanked (same length), so it reads as the declaration it is
+            code = _PURE.sub(lambda m: m[1] + " " * len(m[2]), blank(text))
+            prototypes: list = []
+            defs, blocks = scan(text, code, prototypes)
+            for block in blocks:
+                if block.kind == "class" and block.name:
+                    bases = [_bare_type(re.sub(r"\b(?:public|private|protected|virtual)\b", "", base))
+                             for base in _top_level_split(block.bases)] if block.bases else []
+                    self._classes.setdefault(block.name, [b for b in bases if b])
+            for found in [*defs, *prototypes]:
+                if not found.in_class or not found.scope:
+                    continue
+                start = max(code.rfind(mark, 0, found.parens[0]) for mark in ";{}") + 1
+                after = code[found.parens[1] + 1:found.span[0]]
+                params = code[found.parens[0] + 1:found.parens[1]]
+                voids = frozenset(i for i, param in enumerate(_top_level_split(params)) if _VOID_PARAM.fullmatch(param))
+                member = _Member(bool(re.search(r"\bvirtual\b", code[start:found.parens[0]])),
+                                 bool(re.search(r"\b(?:override|final)\b", after)), voids)
+                self._members[found.scope].setdefault(found.name, []).append(member)
+
+    def _resolve(self, name: str, scope: str) -> str | None:
+        """The class `name` means where `scope` (namespaces and classes joined by ::) writes it: the innermost
+        enclosing scope that has it, else the only class of that name."""
+        name = _bare_type(name)
+        parts = [p for p in scope.split("::") if p]
+        for depth in range(len(parts), -1, -1):
+            key = "::".join(parts[:depth] + [name])
+            if key in self._classes:
+                return key
+        tail = [key for key in self._classes if key.endswith("::" + name)]
+        return tail[0] if len(tail) == 1 else None
+
+    def _scope_of(self, key: str) -> str:
+        return key.rsplit("::", 1)[0] if "::" in key else ""
+
+    def _declares_virtual(self, key: str, method: str, index: int, seen: set[str]) -> bool:
+        """Whether class `key` or a base of it declares `method` virtual with a `void *` parameter at `index`."""
+        if key in seen:
+            return False
+        seen.add(key)
+        mine = [m for m in self._members.get(key, {}).get(method, []) if index in m.voids]
+        if any(m.virtual or m.override for m in mine):
+            return True
+        return any(base is not None and self._declares_virtual(base, method, index, seen)
+                   for base in (self._resolve(b, self._scope_of(key)) for b in self._classes.get(key, [])))
+
+    def fixed(self, owner: str, method: str, index: int) -> bool:
+        """Whether the parameter at `index` of member `method` of class `owner` (as a definition qualifies it) is a
+        `void *` its class declares and a base class's virtual fixes: declared `override`/`final`, or the same
+        member with a `void *` there is virtual in a base."""
+        if self._classes is None:
+            self._load()
+        owner = _bare_type(owner)
+        key = self._resolve(owner.rsplit("::", 1)[-1], self._scope_of(owner))
+        if key is None:
+            return False
+        mine = [m for m in self._members.get(key, {}).get(_bare_type(method), []) if index in m.voids]
+        if not mine:
+            return False
+        if any(m.override for m in mine):
+            return True
+        return any(base is not None and self._declares_virtual(base, _bare_type(method), index, {key})
+                   for base in (self._resolve(b, self._scope_of(key)) for b in self._classes.get(key, [])))
 
 
 _VALUE_NAME = re.compile(r"(?<![\w.>~])(?:\w+::)*([A-Za-z_]\w*)\b(?!\s*[(*&\w])")
@@ -1882,7 +2023,8 @@ PARSED = {
     "repeat_cast": ((), lambda rel, text, source, image: repeat_casts(source) if "*)" in text or "_cast" in text
                     else []),
     "redundant_cast": ((), lambda rel, text, source, image: redundant_casts(source)),
-    "void_value": ((), lambda rel, text, source, image: void_values(source) if "void" in text else []),
+    "void_value": ((), lambda rel, text, source, image: void_values(source, source.virtuals) if "void" in text
+                   else []),
     "pointer_as_int": ((), lambda rel, text, source, image: pointers_as_int(source)),
     "scalar_view": ((), lambda rel, text, source, image: scalar_views(source) if "*)" in text or "_cast" in text
                     else []),
@@ -1915,12 +2057,15 @@ def _elsewhere(pattern: Pattern) -> bool:
 
 
 def parsed_findings(text: str, catalog: Iterable[Pattern], rel: str | None = None, header: bool = False,
-                    image: tuple[int, int] | None = None, source: _Source | None = None) -> list[tuple[int, str, str]]:
+                    image: tuple[int, int] | None = None, source: _Source | None = None,
+                    virtuals: Virtuals | None = None) -> list[tuple[int, str, str]]:
     """(1-based line, key, text) of the parser-judged checks in a whole file. Those that need the file's path or the
-    image's range are skipped without them."""
+    image's range are skipped without them; `virtuals` (the tree's classes) judges overrides beyond the file's."""
     if rel is not None:
         header = Path(rel).suffix.lower() in HEADER_SUFFIXES
     source = source or _Source(text)
+    if virtuals is not None:
+        source.virtuals = virtuals
     out = []
     for pattern in catalog:
         if (header and pattern.sources_only) or not _parsed(pattern):
@@ -1933,7 +2078,8 @@ def parsed_findings(text: str, catalog: Iterable[Pattern], rel: str | None = Non
 
 
 def located(text: str, catalog: Iterable[Pattern], header: bool = False, rel: str | None = None,
-            image: tuple[int, int] | None = None, source: _Source | None = None) -> list[tuple[int, str, str]]:
+            image: tuple[int, int] | None = None, source: _Source | None = None,
+            virtuals: Virtuals | None = None) -> list[tuple[int, str, str]]:
     """(1-based line, key, text) of every finding in a file (`rel` its path, which also says whether it is a header)
     or a piece of one. Comments and string literals are blanked with every line kept in place."""
     catalog = list(catalog)
@@ -1948,7 +2094,7 @@ def located(text: str, catalog: Iterable[Pattern], header: bool = False, rel: st
         for match in source.matches(pattern):
             line = line or _line_index(source.kept)
             out.append((line(match.start()), pattern.key, match[0][:80]))
-    return out + parsed_findings(text, catalog, rel, header, image, source)
+    return out + parsed_findings(text, catalog, rel, header, image, source, virtuals)
 
 
 def count(text: str, catalog: Iterable[Pattern], header: bool = False, rel: str | None = None,
@@ -2059,9 +2205,10 @@ class _Scan:
     c_definitions: list = field(default_factory=list)   # a C++ source's extern_c_defined()
 
 
-def _scan(rel: str, text: str, catalog: list[Pattern], image: tuple[int, int] | None, keep: bool = False) -> _Scan:
+def _scan(rel: str, text: str, catalog: list[Pattern], image: tuple[int, int] | None, keep: bool = False,
+          virtuals: Virtuals | None = None) -> _Scan:
     source = _Source(text)
-    found = located(text, catalog, rel=rel, image=image, source=source)
+    found = located(text, catalog, rel=rel, image=image, source=source, virtuals=virtuals)
     bodies: dict[str, int] = {}
     for offset, _, name in source.bodies:
         bodies.setdefault(name, source.line(offset))
@@ -2527,7 +2674,8 @@ def audit(project: Project, repo: str, paths: list[str] | None = None, revision:
     root = project.root(repo)
     texts = dict(_revision_files(root, revision, roots, exclude) if revision else _tree_files(root, roots, exclude))
     image = image_range(project, repo)
-    scans = {rel: _scan(rel, text, catalog, image) for rel, text in texts.items()}
+    virtuals = Virtuals(texts)
+    scans = {rel: _scan(rel, text, catalog, image, virtuals=virtuals) for rel, text in texts.items()}
     config = _config(project, repo, revision, tree)
     other = _library(root, revision, _context_roots(project, repo, paths)) \
         if tree & (_LIBRARY_CHECKS | {"misowned_member", "overlay_type"}) else {}
@@ -2645,11 +2793,15 @@ def compare(project: Project, repo: str, before: str, after: str | None = None,
     head_config = _config(project, repo, after, tree)
     changed = set(hunks)
     head_texts = dict(_revision_files(root, after, roots, exclude) if after else _tree_files(root, roots, exclude))
-    head = {rel: _scan(rel, text, catalog, image, keep=rel in changed) for rel, text in head_texts.items()}
+    head_virtuals = Virtuals(head_texts)
+    head = {rel: _scan(rel, text, catalog, image, keep=rel in changed, virtuals=head_virtuals)
+            for rel, text in head_texts.items()}
     wanted = sorted(changed) if len(changed) <= 500 else roots
     base_texts = {rel: text for rel, text in (_revision_files(root, before, wanted, exclude) if changed else ())
                   if rel in changed}
-    base_changed = {rel: _scan(rel, text, catalog, image, keep=True) for rel, text in base_texts.items()}
+    base_virtuals = Virtuals(lambda: {rel: text for rel, text in head_texts.items() if rel not in changed} | base_texts)
+    base_changed = {rel: _scan(rel, text, catalog, image, keep=True, virtuals=base_virtuals)
+                    for rel, text in base_texts.items()}
     base = {rel: scan for rel, scan in head.items() if rel not in changed} | base_changed
     head_library = base_library = head_members = base_members = None
     head_other: dict[str, str] = {}

@@ -27,7 +27,7 @@ _NOT_A_NAME = {"decltype", "noexcept", "__attribute__", "alignas", "__declspec",
                "if", "for", "while", "switch", "return", "catch", "void", "int", "char", "bool", "float", "double",
                "auto", "const", "unsigned", "signed", "long", "short"}
 _CLASS_HEAD = re.compile(r"\b(?:class|struct|union)\b(?:\s+(?:\[\[[^\]]*\]\]\s*|alignas\s*\([^)]*\)\s*)*"
-                         r"(?P<name>[A-Za-z_][\w:]*))?\s*(?:final\s*)?(?::(?!:)[^{;]*)?$")
+                         r"(?P<name>[A-Za-z_][\w:]*))?\s*(?:final\s*)?(?::(?!:)(?P<bases>[^{;]*))?$")
 _COMMENTS = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.S)
 _NAME_BEFORE = re.compile(r"((?:[A-Za-z_]\w*\s*(?:<[^<>(){};]*>)?\s*::\s*)*~?[A-Za-z_]\w*)\s*$")
 
@@ -64,6 +64,7 @@ class Block:
     name: str        # enclosing scopes and its own name joined by :: ("" for an anonymous or extern block)
     open: int        # 0-based line of the opening brace
     end: int         # 0-based line of the closing brace (the last line when it is not closed)
+    bases: str = ""  # a class's base list as written (`public ns::Base, Other<T>`)
 
 
 def blank(text: str) -> str:
@@ -170,9 +171,10 @@ def scan(text: str, code: str | None = None,
     entered: list[Block] = []
     scopes: list[tuple[str, str, int]] = []   # (kind, name, index in entered) of the blocks open here
 
-    def enter(kind: str, name: str, at: int) -> None:
+    def enter(kind: str, name: str, at: int, bases: str = "") -> None:
         scopes.append((kind, name, len(entered)))
-        entered.append(Block(kind, "::".join(n for _, n, _ in scopes if n) if name else "", line(at), line(len(code))))
+        entered.append(Block(kind, "::".join(n for _, n, _ in scopes if n) if name else "", line(at), line(len(code)),
+                             " ".join(bases.split())))
 
     def leave(at: int) -> None:
         index = scopes.pop()[2]
@@ -218,7 +220,7 @@ def scan(text: str, code: str | None = None,
             continue
         klass = _CLASS_HEAD.search(clean)
         if klass and "=" not in clean[:klass.start()]:
-            enter("class", (klass["name"] or "").rsplit("::", 1)[-1], at)
+            enter("class", (klass["name"] or "").rsplit("::", 1)[-1], at, klass["bases"] or "")
             head_start = position = at + 1
             continue
         found = _declarator(head) if "(" in head else None

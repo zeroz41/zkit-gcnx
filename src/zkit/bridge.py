@@ -1654,6 +1654,10 @@ def check(project: Project, repo: str, base: str = "HEAD", paths: list[str] | No
         catalog = quality.patterns(project, repo)
         image = quality.image_range(project, repo)
         roots, exclude = quality._paths(project, repo, None)
+        # the tree's classes, read only when a cast of a `void *` parameter needs its base's virtual: the changed
+        # files as checked, every other one as in the working tree
+        virtuals = quality.Virtuals(lambda: dict(quality._tree_files(root, roots, exclude))
+                                    | {rel: text for rel, text in texts.items() if text is not None})
         # one source tree builds every target of its repository (other versions of the game): a placeholder any of
         # their symbols carry is that callee's naming debt
         carriers = [target] + [name for name, other in project.config.get("targets", {}).items()
@@ -1674,11 +1678,13 @@ def check(project: Project, repo: str, base: str = "HEAD", paths: list[str] | No
                 before = _git_run(root, "show", f"{base_commit}:{rel}")
                 if not before.returncode:
                     had.update(key for number, key, _ in quality.parsed_findings(before.stdout, catalog, rel,
-                                                                                 image=image) if number in gone)
+                                                                                 image=image, virtuals=virtuals)
+                               if number in gone)
             # the parser-judged checks read the whole file: a forward declaration of what it defines is fine
             parsed = collections.defaultdict(list)
             labels = {p.key: p.label for p in catalog}
-            for number, key, text in quality.parsed_findings(texts[rel], catalog, rel, image=image):
+            for number, key, text in quality.parsed_findings(texts[rel], catalog, rel, image=image,
+                                                             virtuals=virtuals):
                 parsed[number].append({"key": key, "label": labels[key], "text": text})
             for number, line in enumerate(quality.blank_comments(texts[rel]).splitlines(), 1):
                 if added is not None and number not in added:

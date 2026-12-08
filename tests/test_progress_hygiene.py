@@ -783,6 +783,47 @@ class QualityTests(unittest.TestCase):
                           (28, "offsetof_access", "[offsetof(T, a)"), (28, "offsetof_access", "p + offsetof(T, b)"),
                           (28, "slot_name", "->m4("), (29, "string_cast", '(void *)"name"')])
 
+    def test_void_parameters_of_overrides(self):
+        """A `void *` parameter an override casts is not void_value when a base class's virtual declares it `void *`
+        (the override cannot choose its type): judged on the tree's classes (Virtuals), through namespaces, pure,
+        implicit and `override` declarations and in-class bodies. A free function, a non-virtual member, a virtual the class
+        itself introduces and an overload whose base parameter is another type are still flagged."""
+        catalog = quality.patterns()
+        header = ("namespace ai {\nclass State {\npublic:\n    virtual void onEnter(void *owner, State *prev) = 0;\n"
+                  "    virtual void onLeave(void *owner, State *next) = 0;\n    virtual void onStep(void *, void const *) = 0;\n"
+                  "};\n}\nnamespace app {\nclass Idle : public ::ai::State {\npublic:\n"
+                  "    virtual void onEnter(void *, ai::State *);\n    void onStep(void *, const void *) override;\n"
+                  "    void onLeave(void *owner, void *next);\n    void helper(void *data);\n"
+                  "    virtual void fresh(void *data);\n};\nclass Busy : public Idle {\npublic:\n"
+                  "    void onEnter(void *owner, ai::State *prev);\n};\n}\n")
+        source = ("namespace app {\nvoid Idle::onEnter(void *owner, ai::State *prev) {\n    ((Game *)owner)->start();\n}\n"
+                  "void Idle::onStep(void *owner, const void *arg) {\n    ((Game *)owner)->step();\n}\n"
+                  "void Idle::onLeave(void *owner, void *next) {\n    ((Game *)next)->stop();\n}\n"
+                  "void Idle::helper(void *data) {\n    ((Game *)data)->x = 1;\n}\n"
+                  "void Idle::fresh(void *data) {\n    ((Game *)data)->y = 1;\n}\n"
+                  "void free_step(void *owner) {\n    ((Game *)owner)->z = 1;\n}\n}\n"
+                  "void app::Busy::onEnter(void *owner, ai::State *prev) {\n    ((Game *)owner)->busy();\n}\n")
+        texts = {"include/ai/State.h": header, "src/idle.cpp": source}
+        flagged = lambda found: sorted(f for f in found if f[1] == "void_value")
+        alone = [(2, "void_value", "void *owner"), (5, "void_value", "void *owner"), (8, "void_value", "void *next"),
+                 (11, "void_value", "void *data"), (14, "void_value", "void *data"),
+                 (17, "void_value", "void *owner"), (21, "void_value", "void *owner")]
+        self.assertEqual(flagged(quality.parsed_findings(source, catalog, "src/idle.cpp")), alone)
+        tree = quality.Virtuals(texts)
+        self.assertEqual(flagged(quality.parsed_findings(source, catalog, "src/idle.cpp", virtuals=tree)),
+                         [(8, "void_value", "void *next"), (11, "void_value", "void *data"),
+                          (14, "void_value", "void *data"), (17, "void_value", "void *owner")])
+        self.assertEqual(flagged(quality._scan("src/idle.cpp", source, catalog, None, keep=True,
+                                               virtuals=quality.Virtuals(lambda: texts)).found),
+                         [(8, "void_value", "void *next"), (11, "void_value", "void *data"),
+                          (14, "void_value", "void *data"), (17, "void_value", "void *owner")])
+        # a class in the file itself: an in-class override needs no tree; a class with no such base is flagged
+        local = ("struct Local : ai::State {\n    void onEnter(void *owner, ai::State *prev) override {\n"
+                 "        ((Game *)owner)->start();\n    }\n};\nstruct Plain {\n    void onEnter(void *owner) {\n"
+                 "        ((Game *)owner)->start();\n    }\n};\n")
+        self.assertEqual(flagged(quality.parsed_findings(local, catalog, "src/local.cpp")),
+                         [(7, "void_value", "void *owner")])
+
     def test_overlay_structs_and_renamed_blobs(self):
         """A plain struct that starts with padding or is one array, which files cast to but never use as a type, is
         overlay_type; one used as a type anywhere is not. A struct of bytes a change adds in place of a ByteBlock of
