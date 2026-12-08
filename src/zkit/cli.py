@@ -325,7 +325,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--objdiff", type=Path, help="also write objdiff's project file here")
     c.add_argument("--compiled", type=Path, help="where the build writes each unit's object (for --objdiff)")
     c = add("apply", help="Names from the build back into the symbols file: compiled symbols whose name differs from "
-                          "the target object's at the same place (renames made in the source)")
+                          "the target object's at the same place (renames made in the source); and, on Switch, "
+                          "class tables (`_ZTV`) named on their address point moved back to their start")
     c.add_argument("--write", action="store_true", help="rewrite the symbols file (default: list the renames)")
     c.add_argument("--limit", type=int, default=40)
     c = add("link", help="Link the original back together from delinked and compiled objects and check it against "
@@ -981,13 +982,25 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
     if command == "apply":
         from . import apply
         data = apply.renames(project, target)
-        lines = [f"{len(data['renames'])} renames in {data['units']} units"
+        lines = ["no build yet: no renames from compiled objects" if data.get("unbuilt") else
+                 f"{len(data['renames'])} renames in {data['units']} units"
                  + (f"; {len(data['layouts_differ'])} sections whose layouts differ were left alone"
                     if data["layouts_differ"] else "")]
         lines += [f"  0x{r['address']:08X} {r['old']} -> {r['new']} ({r['unit']})" for r in data["renames"][:args.limit]]
         if args.write and data["renames"]:
             data["written"] = apply.write(project, target, data["renames"])
             lines.append(f"rewrote {data['written']} symbols; rebuild so the target objects carry the new names")
+        starts = apply.table_starts(project, target)       # read after the renames: a name may make a table
+        if starts["moves"]:
+            lines.append(f"{len(starts['moves'])} class tables named on their address point start 0x10 earlier"
+                         + (f"; {len(starts['resized'])} objects before them end there" if starts["resized"] else ""))
+            lines += [f"  0x{m.label:08X} -> 0x{m.start:08X} size 0x{m.size:X} {m.old}"
+                      + (f" -> {m.name}" if m.name != m.old else "") for m in starts["moves"][:args.limit]]
+            if args.write:
+                data["table_starts"] = apply.write_table_starts(project, target, starts)
+                lines.append(f"rewrote {data['table_starts']} symbol lines for the table starts; rebuild")
+        data["moves"] = [{"label": m.label, "start": m.start, "size": m.size, "old": m.old, "name": m.name}
+                         for m in starts["moves"]]
         return data, "\n".join(lines)
     if command == "link":
         from . import link

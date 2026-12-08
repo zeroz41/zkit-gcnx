@@ -369,6 +369,81 @@ class TableExtentTests(unittest.TestCase):
         self.assertEqual(itanium._groups(program, 0x1000, 0x30), [])
 
 
+class TableStartTests(unittest.TestCase):
+    """Class tables a symbols file names on their address point (where code points, so where a data label was
+    made) start 0x10 earlier, at their offset-to-top and typeinfo words."""
+
+    def setUp(self):
+        from types import SimpleNamespace
+        data = SimpleNamespace(offset=0x1000, size=0x100, kind="data")
+        code = SimpleNamespace(offset=0x0, size=0x1000, kind="code")
+        self.functions = {0x100: 0, 0x140: 1, 0x180: 2}
+        # 0x1010 A: header, slots 0x1020 0x1028; 0x1030 B: header, slots 0x1040 (a pure virtual at 0x1048);
+        # 0x1050 C: offset-to-top, typeinfo pointer (RTTI), slot 0x1060; 0x1070 a plain word
+        self.pointers = {0x1020: 0x100, 0x1028: 0x140, 0x1040: 0x180, 0x1058: 0x10A0, 0x1060: 0x100}
+        self.imports = {0x1048: "__cxa_pure_virtual", 0x10A0: "_ZTVN10__cxxabiv117__class_type_infoE+16"}
+        self.words = {0x1070: 5}
+        self.image = SimpleNamespace(section_at=lambda a: code if a < 0x1000 else data if a < 0x1100 else None,
+                                     pointers=self.pointers, imports=self.imports,
+                                     u64=lambda a: self.words.get(a, 0))
+
+    def program(self, objects):
+        from types import SimpleNamespace
+        from zkit.program import DataObject
+        return SimpleNamespace(image=self.image, function_index=self.functions, platform=Switch(),
+                               objects=[DataObject(a, size, name, ".data") for a, size, name in objects])
+
+    LABELLED = [(0x1000, 0x20, "_ZN1x4dataE"), (0x1020, 0x20, "_ZTV1A"), (0x1040, 0x20, "lbl_7100001040"),
+                (0x1060, 0x10, "lbl_7100001060"), (0x1070, 0x8, "lbl_7100001070")]
+
+    def test_a_run_of_tables_moves_to_its_starts(self):
+        """The named table moves back 0x10, the object before it ends at its start; the labels on the address
+        points of the tables after it (the run) move with it, the last one keeping its end."""
+        moves, resized, absorbed = itanium.table_starts(self.program(self.LABELLED))
+        self.assertEqual([(m.label, m.start, m.size, m.name) for m in moves],
+                         [(0x1020, 0x1010, 0x20, "_ZTV1A"), (0x1040, 0x1030, 0x20, "lbl_7100001030"),
+                          (0x1060, 0x1050, 0x20, "lbl_7100001050")])
+        self.assertEqual((resized, absorbed), ({0x1000: 0x10}, set()))
+        lines = [f"{n} = .data:0x{a:08X}; // type:object size:0x{s:X} scope:global" for a, s, n in self.LABELLED]
+        from zkit import apply
+        out, changed = apply.table_start_lines(lines, moves, resized, absorbed)
+        self.assertEqual(changed, 4)
+        self.assertEqual(out[:4], ["_ZN1x4dataE = .data:0x00001000; // type:object size:0x10 scope:global",
+                                   "_ZTV1A = .data:0x00001010; // type:object size:0x20 scope:global",
+                                   "lbl_7100001030 = .data:0x00001030; // type:object size:0x20 scope:global",
+                                   "lbl_7100001050 = .data:0x00001050; // type:object size:0x20 scope:global"])
+        self.assertEqual(out[4], lines[4])
+
+    def test_only_a_named_table_starts_a_run(self):
+        """Placeholder labels alone stay where the code points; a run starting in the middle leaves the label
+        before it on its slots."""
+        objects = [o if o[0] != 0x1020 else (0x1020, 0x20, "lbl_7100001020") for o in self.LABELLED]
+        self.assertEqual(itanium.table_starts(self.program(objects))[0], [])
+        objects = [o if o[0] != 0x1040 else (0x1040, 0x20, "_ZTV1B") for o in objects]
+        moves, resized, _ = itanium.table_starts(self.program(objects))
+        self.assertEqual([(m.label, m.start, m.size) for m in moves], [(0x1040, 0x1030, 0x20), (0x1060, 0x1050, 0x20)])
+        self.assertEqual(resized, {0x1020: 0x10})
+
+    def test_no_move_without_the_header_s_evidence(self):
+        """A table already named at its start, a named object in the header, an offset-to-top that is not zero
+        or a typeinfo word that is no typeinfo leave the symbol where it is; a placeholder in the header goes."""
+        at_start = [(0x1000, 0x10, "_ZN1x4dataE"), (0x1010, 0x20, "_ZTV1A")]
+        self.assertEqual(itanium.table_starts(self.program(at_start))[0], [])
+        named = self.LABELLED[:1] + [(0x1018, 0x8, "_ZN1x1yE")] + self.LABELLED[1:]
+        named[0] = (0x1000, 0x18, "_ZN1x4dataE")
+        self.assertEqual(itanium.table_starts(self.program(named))[0], [])
+        label = [(0x1000, 0x18, "_ZN1x4dataE"), (0x1018, 0x8, "lbl_7100001018")] + self.LABELLED[1:]
+        moves, resized, absorbed = itanium.table_starts(self.program(label))
+        self.assertEqual((moves[0].start, resized, absorbed), (0x1010, {0x1000: 0x10}, {0x1018}))
+        self.words[0x1010] = 8
+        self.assertEqual(itanium.table_starts(self.program(self.LABELLED))[0], [])
+        del self.words[0x1010]
+        self.pointers[0x1018] = 0x1070                                   # a pointer to plain data
+        self.assertEqual(itanium.table_starts(self.program(self.LABELLED))[0], [])
+        self.pointers[0x1018] = 0x10A0                                   # to a typeinfo object
+        self.assertEqual(len(itanium.table_starts(self.program(self.LABELLED))[0]), 3)
+
+
 class HeaderDebtTests(unittest.TestCase):
     def test_a_header_declares_virtuals_a_source_file_must_not(self):
         from zkit import quality

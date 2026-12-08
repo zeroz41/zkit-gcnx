@@ -7,6 +7,10 @@ sides hold the same number of symbols at the same offsets with the same sizes, t
 target symbol's compiled counterpart is the one at its offset. A different name there is a rename, applied at the
 symbol's original address (from the target's `.note.split`). Sections whose layouts differ are reported, never
 guessed.
+
+On Switch, a class table named on its address point (the label discovery made where the code points) is moved to
+its start, 0x10 earlier, with the object before it ending there (`itanium.table_starts`): an Itanium `_ZTV`
+object starts with its offset-to-top and typeinfo words, and the compiled table is that whole object.
 """
 
 from __future__ import annotations
@@ -70,8 +74,11 @@ def unit_renames(target_path: Path, base_path: Path) -> tuple[list[dict], list[s
 
 def renames(project: Project, target: str) -> dict[str, Any]:
     from .objects import objdiff_units
-    root = project.root(project.target(target)["repository"])
+    config = project.target(target)
+    root = project.root(config["repository"])
     found, unsure, units = [], [], 0
+    if not project.file(config["repository"], config.get("objdiff", "objdiff.json")).is_file():
+        return {"target": target, "units": 0, "renames": [], "layouts_differ": [], "unbuilt": True}
     for name, unit in sorted(objdiff_units(project, target).items()):
         target_path, base_path = unit.get("target_path"), unit.get("base_path")
         if not target_path or not base_path or not (root / target_path).is_file() or not (root / base_path).is_file():
@@ -99,5 +106,58 @@ def write(project: Project, target: str, rows: list[dict]) -> int:
             line = row["new"] + match["rest"]
             changed += 1
         lines.append(line)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return changed
+
+
+def table_starts(project: Project, target: str) -> dict[str, Any]:
+    """Switch: the class tables the symbols file names on their address point, moved to their start
+    (`itanium.table_starts`), and the objects before them that end there."""
+    from . import itanium
+    from .program import Program
+    program = Program.from_project(project, target)
+    if program.platform.name != "switch":
+        return {"target": target, "moves": [], "resized": {}, "absorbed": []}
+    moves, resized, absorbed = itanium.table_starts(program)
+    return {"target": target, "moves": moves, "resized": resized, "absorbed": sorted(absorbed)}
+
+
+def table_start_lines(lines: list[str], moves, resized: dict[int, int], absorbed) -> tuple[list[str], int]:
+    """A symbols file's lines with each moved table at its start (a placeholder renamed for it), the objects
+    before them cut to end there and the labels inside the headers gone; and how many lines changed."""
+    from .gc import SYMBOL_LINE
+    by_label = {m.label: m for m in moves}
+    absorbed = set(absorbed)
+    out, changed = [], 0
+    for line in lines:
+        match = SYMBOL_LINE.match(line.strip())
+        address = int(match["address"], 16) if match else None
+        if address is None or address not in by_label and address not in resized and address not in absorbed:
+            out.append(line)
+            continue
+        changed += 1
+        if address in absorbed:
+            continue
+        name, attrs, size = match["name"], match["attrs"], resized.get(address)
+        if address in by_label:
+            m = by_label[address]
+            if name != m.old:
+                raise ValueError(f"symbols changed under the table at 0x{address:X}: {name}, not {m.old}")
+            name, address, size = m.name, m.start, m.size
+        width = max(len(match["address"]), 8)
+        if re.search(r"\bsize:0x[0-9A-Fa-f]+", attrs):
+            attrs = re.sub(r"\bsize:0x[0-9A-Fa-f]+", f"size:0x{size:X}", attrs, count=1)
+        else:
+            attrs = attrs.replace("type:object", f"type:object size:0x{size:X}", 1)
+        out.append(f"{name} = {match['section']}:0x{address:0{width}X}; //{attrs}")
+    return out, changed
+
+
+def write_table_starts(project: Project, target: str, found: dict[str, Any]) -> int:
+    """Rewrite the symbols file with `table_start_lines`; returns how many lines changed."""
+    config = project.target(target)
+    path = project.file(config["repository"], config["symbols"])
+    lines, changed = table_start_lines(path.read_text(encoding="utf-8").splitlines(), found["moves"],
+                                       found["resized"], found["absorbed"])
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return changed

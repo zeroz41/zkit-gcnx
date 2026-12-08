@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import collections
 import re
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -188,6 +189,108 @@ def typeinfo_word(image, at: int) -> int | None:
         segment = image.section_at(image.pointers[at])
         return image.pointers[at] if segment is not None and segment.kind == "data" else None
     return None if image.u64(at) else 0
+
+
+@dataclass(frozen=True)
+class TableStart:
+    label: int                         # where the symbol was: the table's address point, its first slot
+    start: int                         # where the table starts: its offset-to-top word, 0x10 before
+    size: int                          # the symbol's size from there
+    old: str
+    name: str                          # a placeholder takes the new start's address
+
+
+def _typeinfo_reference(image, at: int) -> bool:
+    """A table header's typeinfo word: zero (built without RTTI), a relocation to an imported `_ZTI`, or a pointer
+    to a typeinfo object of the module (its first word the import of a `__cxxabiv1` type-info table)."""
+    from .rtti import KINDS
+    if at in image.imports:
+        return image.imports[at].split("+", 1)[0].startswith("_ZTI")
+    if at in image.pointers:
+        return image.imports.get(image.pointers[at], "").split("+", 1)[0] in KINDS
+    return image.u64(at) == 0
+
+
+def _address_point(image, address: int, starts) -> bool:
+    """Whether `address` is a class table's address point, its primary group's first slot: the two words
+    before it an offset-to-top of zero and a typeinfo word (`_typeinfo_reference`), and the slots from it
+    functions (an import in a slot is another module's function, a pure virtual), at least one the module's."""
+    from .signatures import itanium_slots
+    top = address - 16
+    try:
+        if top in image.pointers or top in image.imports or image.u64(top) \
+                or not _typeinfo_reference(image, address - 8):
+            return False
+    except (ValueError, IndexError, struct.error):
+        return False
+    slots = []
+    while True:
+        slot = itanium_slots(image, top + 8 * len(slots), 1, starts)
+        if not slot or slot[0][0] == "other":
+            break
+        slots.append(slot[0][0])
+        if len(slots) >= 4096:
+            break
+    return "function" in slots and slots[0] in ("function", "import")
+
+
+def table_starts(program: Program) -> tuple[list[TableStart], dict[int, int], set[int]]:
+    """Switch class tables whose symbol sits on the address point (where the code points, so where a data label
+    is made) instead of the table's start: (moves, resized, absorbed). A `_ZTV` symbol on an address point
+    (`_address_point`) starts 0x10 earlier, at its offset-to-top word. The 0x10 bytes were the end of the object
+    before it, which now ends there (`resized`); a placeholder label inside them goes (`absorbed`), a named object
+    there leaves the table where it is. A placeholder label starting where a moved table ends and sitting on an
+    address point itself is the next table of the same run: it moves too, and the table before it ends at its
+    new start. The last table of a run keeps its end."""
+    from .score import placeholder
+    image = program.image
+    if not hasattr(image, "pointers") or not hasattr(image, "imports"):
+        return [], {}, set()
+    starts = program.function_index
+    objects = sorted((o for o in program.objects if o.size), key=lambda o: o.address)
+    at = {o.address: i for i, o in enumerate(objects)}
+    def header_free(i: int) -> bool:                   # only placeholder labels start in the 0x10 bytes
+        j = i - 1
+        while j >= 0 and objects[j].address >= objects[i].address - 16:
+            if not placeholder(objects[j].name):
+                return False
+            j -= 1
+        return True
+
+    moving: set[int] = set()
+    for i, o in enumerate(objects):
+        if not (o.name.startswith("_ZTV") and _address_point(image, o.address, starts) and header_free(i)):
+            continue
+        k = i
+        while True:
+            moving.add(objects[k].address)
+            end = objects[k].address + objects[k].size
+            k += 1
+            if k == len(objects) or objects[k].address != end or objects[k].address in moving \
+                    or not placeholder(objects[k].name) or not _address_point(image, end, starts) \
+                    or not header_free(k):
+                break
+    moves: list[TableStart] = []
+    resized: dict[int, int] = {}
+    absorbed: set[int] = set()
+    for address in sorted(moving):
+        i, start = at[address], address - 16
+        o = objects[i]
+        before, j = [], i - 1
+        while j >= 0 and objects[j].address + objects[j].size > start:
+            before.append(objects[j])
+            j -= 1
+        absorbed |= {b.address for b in before if b.address >= start}
+        for b in before:
+            if b.address < start and b.address not in moving:
+                resized[b.address] = min(resized.get(b.address, b.size), start - b.address)
+        end = o.address + o.size
+        following = objects[i + 1] if i + 1 < len(objects) else None
+        if following is not None and following.address == end and following.address in moving:
+            end -= 16                                  # the next table's header is no longer this one's
+        name = f"lbl_{program.platform.text(start)[2:]}" if placeholder(o.name) else o.name
+        moves.append(TableStart(address, start, end - start, o.name, name))
+    return moves, resized, absorbed
 
 
 def _groups(program: Program, address: int, size: int) -> list[Group]:

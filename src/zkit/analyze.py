@@ -35,6 +35,12 @@ def analyze(program: Program, fixed: list[dict[str, Any]] | None = None) -> dict
               and (p.address not in initializers or p.name.startswith("_GLOBAL__sub_I_"))}
     if initializers:                                # what an initializer array calls is named by its file alone
         program = _unnamed(program, initializers)
+    table_starts = ([], {}, set())
+    if program.platform.name == "switch":           # a class table named on its address point starts 0x10 before
+        from . import itanium
+        table_starts = itanium.table_starts(program)
+        if table_starts[0]:
+            program = _tables_moved(program, *table_starts)
     misplaced = _misplaced(program, proposals) if program.platform.name != "gamecube" else {}
     if misplaced:                                   # the copies of a name the donors place elsewhere are labels
         from dataclasses import replace
@@ -69,7 +75,8 @@ def analyze(program: Program, fixed: list[dict[str, Any]] | None = None) -> dict
         symbols |= {p.address: (p.name, "function", 0) for p in own}
         return {"units": proposal, "classes": None, "symbols": symbols,
                 "sizes": sizes, "signatures": named,     # the data named counts for the units' data
-                "weak": weak, "local": {p.address for p in own}, "absorbed": absorbed, "resized": resized}
+                "weak": weak, "local": {p.address for p in own}, "absorbed": absorbed, "resized": resized,
+                "table_starts": table_starts}
     proposal = units.propose(program, fixed, placed, sources)
     result: dict[str, Any] = {"units": proposal, "classes": None, "symbols": {}, "signatures": named,
                               "weak": {p.address for p in named if p.weak}}
@@ -89,6 +96,24 @@ def analyze(program: Program, fixed: list[dict[str, Any]] | None = None) -> dict
     result["classes"] = {"graph": classes.graph(program, tables, found), "declared": declared, "found": found}
     result["symbols"] = symbols
     return result
+
+
+def _tables_moved(program: Program, moves: list, resized: dict[int, int], absorbed: set[int]) -> Program:
+    """The program with `itanium.table_starts`' moves made: each table from its start, the objects before
+    them ending there, the labels inside the headers gone."""
+    from dataclasses import replace
+    by_label = {m.label: m for m in moves}
+    objects = []
+    for o in program.objects:
+        if o.address in absorbed:
+            continue
+        m = by_label.get(o.address)
+        if m is not None and o.size:
+            o = replace(o, address=m.start, size=m.size, name=m.name)
+        elif o.address in resized:
+            o = replace(o, size=resized[o.address])
+        objects.append(o)
+    return program.derived(objects=sorted(objects, key=lambda o: o.address))
 
 
 def _slot_names(program: Program, named: list) -> list:
@@ -315,7 +340,11 @@ def write(program: Program, result: dict[str, Any], symbols_in: Path, folder: Pa
     renamed, weak, local = result["symbols"], result.get("weak", set()), result.get("local", set())
     absorbed, resized = result.get("absorbed", set()), result.get("resized", {})
     lines, seen, starts = [], set(), set()
-    for line in symbols_in.read_text(encoding="utf-8", errors="replace").splitlines():
+    base = symbols_in.read_text(encoding="utf-8", errors="replace").splitlines()
+    if result.get("table_starts") and result["table_starts"][0]:    # tables named on their address point
+        from .apply import table_start_lines
+        base, _ = table_start_lines(base, *result["table_starts"])
+    for line in base:
         match = SYMBOL_LINE.match(line.strip())
         if not match:
             lines.append(line)
