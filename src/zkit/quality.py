@@ -493,6 +493,27 @@ def _declared(declarator: str) -> tuple[str, bool] | None:
     return (names[-1], False) if len(names) > 1 else None
 
 
+_EXPRESSION_ARGUMENT = re.compile(r"""\s*(?:[-+!~&("']|\d|(?:nullptr|true|false|this|sizeof)\b)""")
+
+
+def _direct_initialized(piece: str, name: str) -> bool:
+    """Whether `name(...)` in a file-scope declarator is an object's initializer list, not a parameter list: an
+    argument that starts with a literal, an operator or a parenthesis can never begin a parameter declaration
+    (`Registration r(kTypeEffect, 129, &create);`)."""
+    found = re.search(r"\b" + re.escape(name) + r"\s*\(", piece)
+    if not found:
+        return False
+    depth, start, args = 1, found.end(), []
+    for index in range(found.end(), len(piece)):
+        depth += {"(": 1, ")": -1}.get(piece[index], 0)
+        if depth == 1 and piece[index] == ",":
+            args.append(piece[start:index]); start = index + 1
+        elif depth == 0:
+            args.append(piece[start:index])
+            break
+    return any(_EXPRESSION_ARGUMENT.match(arg) for arg in args if arg.strip())
+
+
 def _drop_attributes(head: str) -> str:
     """head with each `__declspec(...)`, `__attribute__((...))` and `alignas(...)` blanked (same length)."""
     for attribute in list(_ATTRIBUTE.finditer(head)):
@@ -785,7 +806,8 @@ def local_decl_debt(text: str, source: _Source | None = None) -> tuple[list[tupl
             # A qualified name outside its class or namespace can only be defined there (C++ allows no prototype of
             # `X::f` and no `extern` of `X::v` outside X): `T X::v("x", &y);` is a static member direct-initialized.
             qualified = bool(re.search(r"::\s*" + re.escape(name) + r"\s*(?:\(|\[|$)", piece))
-            if initialized or qualified or not (function or extern):
+            direct = function and not extern and _direct_initialized(piece, name)
+            if initialized or qualified or direct or not (function or extern):
                 defined.add(name)
             elif not (under_c or single_c or (function and internal)):
                 declared.append((lead, name, " ".join(head.split())[:80]))

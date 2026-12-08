@@ -610,6 +610,15 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(quality.local_decl_debt(text)[0], [(5, "void heap_free(void *)")])
         self.assertEqual(quality.count(text, quality.patterns())["local_decl"], 1)
 
+    def test_direct_initialized_objects_are_definitions(self):
+        """`T x(args);` whose arguments include a literal, an address or an operator initializes an object (a
+        definition); a list of type names stays a prototype."""
+        text = ('#include "plugin.h"\nRegistration g_meter(kTypeEffect, VENDOR_ID, 129, CreateMeter);\n'
+                'Registration g_sink(kTypeSink, &g_desc, -1);\nHandle open_handle(Handle, int);\n'
+                'Table g_names("a", nullptr);\n')
+        self.assertEqual(quality.local_decl_debt(text)[0], [(4, "Handle open_handle(Handle, int)")])
+        self.assertEqual(quality.count(text, quality.patterns())["local_decl"], 1)
+
     def test_address_comments_need_the_image(self):
         image = (0x8000C000, 0x805E1224)
         text = ("// moved from 0x8043E828\nu32 mask = 0x80000000; // 0x80000000 is the sign bit\n"
