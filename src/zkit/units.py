@@ -77,6 +77,7 @@ class Evidence:
     static_users: dict = field(default_factory=dict)   # an object every user forms directly -> its users (`_direct_reach`)
     names: dict[int, str] = field(default_factory=dict)        # function index -> `Class::method` it cites
     placed: set[int] = field(default_factory=set)              # function indexes whose file is another build's unit
+    tabled: set[tuple[int, int, str]] = field(default_factory=set)   # the joins class tables give (`_table_joins`)
     classed: set[int] = field(default_factory=set)             # function indexes whose file is their class's
     pairs: dict[tuple[int, int, str], tuple[str, str]] = field(default_factory=dict)  # separation -> its files
     edges: dict[tuple[int, int, str], int] = field(default_factory=dict)   # where a file's evidence ends or
@@ -176,7 +177,9 @@ def evidence(program: Program, placed: dict[int, str] | None = None, sources: It
     ev.sources = set(sources)
     _file_evidence(program, ev, placed)
     ev.reach = _cited_reach(ev)
-    ev.joins += _table_joins(program, ev)
+    tabled = _table_joins(program, ev)
+    ev.joins += tabled
+    ev.tabled = set(tabled)
     out_of_order = _tables_out_of_order(program)       # as sure as one file's citations around another's
     ev.joins += out_of_order
     ev.cited += out_of_order
@@ -3081,6 +3084,15 @@ def _static_moves(program: Program, ev: Evidence, units: Units, unit_of: list, f
     return out, reached
 
 
+PLACEHOLDER_UNIT = re.compile(r"(^|_)[0-9A-Fa-f]{8,16}$")
+
+
+def _placeholder_unit(unit: str) -> bool:
+    """A unit named for no file: a placeholder the analysis gave a run of code, its address in the name
+    (`unit_<address>`, `<class>_<address>`: 32- or 64-bit)."""
+    return bool(PLACEHOLDER_UNIT.search(Path(unit).stem))
+
+
 def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int = 60) -> dict[str, Any]:
     """Folds, splits and data claims the evidence proposes for an existing splits.txt."""
     ev = evidence(program)
@@ -3090,10 +3102,18 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
     linker: collections.Counter = collections.Counter(unit_of[i] for i in linker_code(program))   # no unit's code
     linker.pop(None, None)
     folds: dict[tuple[str, str], list[str]] = collections.defaultdict(list)
+    untabled: set[tuple[str, str]] = set()
     for lo, hi, because in ev.joins:
         homes = sorted({unit_of[i] for i in range(lo, hi + 1)} - {None})
         if len(homes) == 2:
             folds[tuple(homes)].append(because)
+            if (lo, hi, because) not in ev.tabled:
+                untabled.add(tuple(homes))
+    # A class table's joins say one class's code is one unit's, not which: between two units each named for a file
+    # (another build's or a cited path, not a placeholder), they say the boundary is off (a class's constructors at
+    # the end of the file before its own, or its members after its file's start), which a fold of two files would
+    # hide; only a placeholder piece folds on them.
+    named = {pair for pair in folds if pair not in untabled and not any(_placeholder_unit(u) for u in pair)}
     own = {i: f for i, f in ev.files.items() if i not in ev.placed and i not in ev.classed}
     for o, fs in _file_statics(ev):               # a file's static, however far apart its users: one unit, unless
         lo, hi = min(fs), max(fs)                 # the code between cites two files (near ones: the tight joins)
@@ -3140,7 +3160,8 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
                                "size": tables[address].size, "unit": next(iter(homes)),
                                "used_by": len(info.constructors), "vtable": True})
     fold_rows = sorted(({"units": list(pair), "shared": len(why), "examples": why[:3]}
-                        for pair, why in folds.items() if pair not in apart), key=lambda r: -r["shared"])
+                        for pair, why in folds.items() if pair not in apart and pair not in named),
+                       key=lambda r: -r["shared"])
     moves, reached = _static_moves(program, ev, units, unit_of, [r["units"] for r in fold_rows])
     claimed = {c["address"] for c in claims}
     for o, unit, count in reached:                # a file's static in no unit, its users far apart in one unit
