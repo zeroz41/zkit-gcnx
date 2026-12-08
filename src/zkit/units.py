@@ -298,6 +298,101 @@ def _merged_users(program: Program) -> dict[DataObject, set[int]]:
     return out
 
 
+def _merged_blocks(program: Program) -> list[tuple[list[DataObject], set[int]]]:
+    """Switch (clang): the blocks of a file's statics merged into one (`.L_MergedGlobals`): objects some function
+    reaches at offsets from another one's address it formed (`aarch64.track_bases`), joined while they share an
+    object or overlap. [(members by address, the functions reaching them so)], blocks of two or more objects."""
+    if program.platform.name != "switch":
+        return []
+    from .aarch64 import track_bases
+    parent: dict[int, int] = {}
+
+    def root(a: int) -> int:
+        while parent.get(a, a) != a:
+            parent[a] = parent.get(parent[a], parent[a])
+            a = parent[a]
+        return a
+    objects: dict[int, DataObject] = {}
+    users: dict[int, set[int]] = collections.defaultdict(set)
+    for i, rows in program.refs.items():
+        if not any(kind == "addr" and (o := program.object_at(a)) is not None and o.section in WRITABLE_SECTIONS
+                   for _, a, kind in rows):
+            continue
+        f = program.functions[i]
+        for base, address, _ in track_bases(program.platform.words(program.image, f.address, f.size),
+                                            f.address).values():
+            held, found = program.object_at(base), program.object_at(address)
+            if held is None or found is None or found is held or found.section != held.section \
+                    or held.section not in WRITABLE_SECTIONS:
+                continue
+            objects[held.address], objects[found.address] = held, found
+            parent[root(found.address)] = root(held.address)
+            users[held.address].add(i)
+            users[found.address].add(i)
+    groups: dict[int, list[int]] = collections.defaultdict(list)
+    for a in objects:
+        groups[root(a)].append(a)
+    spans = sorted((min(m), max(a + max(objects[a].size, 1) for a in m), m) for m in groups.values())
+    out: list[list[int]] = []
+    end = None
+    for lo, hi, members in spans:                 # overlapping blocks are one (a member's fields reached apart)
+        if out and lo < end and objects[out[-1][0]].section == objects[lo].section:
+            out[-1] += members
+            end = max(end, hi)
+        else:
+            out.append(list(members))
+            end = hi
+    return [(sorted((objects[a] for a in m), key=lambda o: o.address), set().union(*(users[a] for a in m)))
+            for m in out]
+
+
+def _blocks_before_globals(program: Program, ev: Evidence, units: Units,
+                           unit_of: list) -> list[tuple[str, tuple[int, int, str]]]:
+    """Switch, built -fPIC with default visibility (`got_globals`): clang merges a file's statics used together into
+    one block (`_merged_blocks`) it creates after all the file's other globals, so in a section nothing the file
+    defines follows its block. A global reached through the GOT (default visibility: never merged) after a block
+    in one unit's range of that section is the next file's, and so is the code reaching the statics after it
+    directly: the unit holds two files. [(unit, (first, last, why))]: the boundary lies after the block's last user,
+    at the latest before the first function of the unit reaching such a static."""
+    if program.platform.name != "switch" or not got_globals(program.cflags):
+        return []
+    blocks = _merged_blocks(program)
+    if not blocks:
+        return []
+    users = program.users()
+    objects = sorted((o for o in program.objects if o.section in WRITABLE_SECTIONS), key=lambda o: o.address)
+    starts = [o.address for o in objects]
+    statics = {o.address: fs for o, fs in _file_statics(ev)}
+    text = program.platform.text
+    out = []
+    for members, fs in blocks:
+        last = max(fs)
+        held = units.at(members[0].address)
+        if held is None or {unit_of[i] for i in fs} != {held}:
+            continue
+        end = max(o.address + max(o.size, 1) for o in members)
+        inside = {o.address for o in members}
+        k = bisect.bisect_left(starts, end)
+        after = None
+        while k < len(objects) and objects[k].section == members[0].section and units.at(objects[k].address) == held:
+            o = objects[k]
+            if o.address not in inside and _through_got(program, o, users.get(o, ())):
+                after = o
+                break
+            k += 1
+        if after is None:
+            continue
+        later = []
+        while k < len(objects) and objects[k].section == after.section and units.at(objects[k].address) == held:
+            later += [i for i in statics.get(objects[k].address, ()) if i > last and unit_of[i] == held]
+            k += 1
+        if not later:
+            continue
+        out.append((held, (last + 1, min(later), f"{after.name} ({after.section}, reached through the GOT) follows "
+                                                 f"the block of statics merged at {text(members[0].address)}")))
+    return out
+
+
 def _formed_directly(program: Program, o: DataObject, fs) -> bool:
     """Whether every function in fs forms o's address itself (adrp), none loads it from a `.got` slot (a global)."""
     from .aarch64 import track_addresses
@@ -3137,6 +3232,8 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
             apart.add(tuple(sorted(inside)))          # whatever data (a global) their code shares
         if len(inside) == 1 and None not in inside:
             splits_needed[next(iter(inside))].append((lo, hi, because))
+    for unit, row in _blocks_before_globals(program, ev, units, unit_of):
+        splits_needed[unit].append(row)
     initializers = _static_initializers(program, unit_of)   # two holding one each are two files (one holding two
     apart |= {pair for pair in folds if all(u in initializers for u in pair)}   # is a separation already)
     claims = []
