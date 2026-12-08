@@ -359,13 +359,14 @@ def link(project: Project, target: str, out: Path, compiled: str = "functions", 
         result["first_difference"] = _first_difference(linker)
     (out / "link.json").write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     if mark and config.get("report"):
-        from .progress import apply_link
+        from .progress import apply_link, report_objects
         report = project.file(config["repository"], config["report"])
         if report.is_file():
             base = linker.platform.base
             ranges = {u.name.rsplit(".", 1)[0]: {section: [(start + base, end + base) for start, end in spans]
                                                  for section, spans in u.ranges.items()} for u in units}
-            result["report_updated"] = apply_link(report, [u.rsplit(".", 1)[0] for u in linked], ranges)
+            result["report_updated"] = apply_link(report, [u.rsplit(".", 1)[0] for u in linked], ranges,
+                                                  report_objects(project, target))
     return result
 
 

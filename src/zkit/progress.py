@@ -460,14 +460,79 @@ def carry(project: Project, target: str, source: str) -> dict[str, Any]:
 
 # A link's proof, written into the report
 
+def _objdiff_base_name(name: str) -> str:
+    """The name objdiff gives a section when it combines it with others of its kind: `.bss.x` -> `.bss`."""
+    cut = name.rfind(".", 1)
+    return name[:cut] if cut > 0 else name
+
+
+def _bss_layout(elf, section) -> list[tuple[int, int]]:
+    """(offset, size) of each sized symbol in a zero-initialized section, as objdiff's BSS diff compares them."""
+    return sorted((s.value, s.size) for s in elf.symbols if s.section == section.index and s.size
+                  and s.kind != "section" and not s.name.startswith("$"))
+
+
+def lone_bss_score(target: Path, base: Path, name: str) -> float | None:
+    """objdiff's BSS score for a target section objdiff left unpaired, or None. objdiff combines a compiled object's
+    per-symbol `.bss.<symbol>` sections (-fdata-sections) into `.bss` only when there are two or more; a lone one
+    keeps its own name, so it never pairs with the target's `.bss` and the report scores the target's section 0
+    whatever its symbols are. Paired, objdiff would compare where each symbol sits and its size: 100 when both
+    sides lay out the same, which is the only case scored here."""
+    from .elf import SHT_NOBITS, Elf
+    try:
+        left, right = Elf.load(target), Elf.load(base)
+    except (OSError, ValueError):
+        return None
+    mine = [s for s in left.sections if s.type == SHT_NOBITS and s.name == name]
+    if len(mine) != 1:
+        return None
+    alike = [s for s in right.sections if s.type == SHT_NOBITS and _objdiff_base_name(s.name) == name]
+    if len(alike) != 1 or alike[0].name == name:      # combined (several) or paired by name already (same name)
+        return None
+    layout = _bss_layout(left, mine[0])
+    return 100.0 if layout and layout == _bss_layout(right, alike[0]) else None
+
+
+def report_objects(project: Project, target: str) -> dict[str, tuple[Path, Path]]:
+    """{report unit name: (target object, compiled object)} from objdiff's project file, for `apply_link`; empty
+    when there is none."""
+    from .objects import objdiff_units
+    try:
+        units = objdiff_units(project, target)
+    except ValueError:
+        return {}
+    root = project.root(project.target(target)["repository"])
+    return {name: (root / u["target_path"], root / u["base_path"]) for name, u in units.items()
+            if u.get("target_path") and u.get("base_path")}
+
+
+def _score_lone_bss(unit: dict, objects: dict[str, tuple[Path, Path]]) -> None:
+    """Score the unit's unpaired `.bss`-like sections that objdiff would have matched (`lone_bss_score`), counting
+    them in its matched data as objdiff counts a 100% data section."""
+    paths = objects.get(str(unit.get("name", "")))
+    if not paths:
+        return
+    own = unit.setdefault("measures", {})
+    for section in unit.get("sections") or []:
+        name = str(section.get("name", ""))
+        if not is_bss(name) or number(section.get("fuzzy_match_percent")) or not int(number(section.get("size"))):
+            continue
+        if lone_bss_score(paths[0], paths[1], name) == 100.0:
+            section["fuzzy_match_percent"] = 100.0
+            own["matched_data"] = str(int(number(own.get("matched_data"))) + int(number(section.get("size"))))
+
+
 def apply_link(path: Path, linked: list[str],
-               ranges: dict[str, dict[str, list[tuple[int, int]]]] | None = None) -> bool:
+               ranges: dict[str, dict[str, list[tuple[int, int]]]] | None = None,
+               objects: dict[str, tuple[Path, Path]] | None = None) -> bool:
     """Mark the units a link proved (zkit link: every byte of them placed from the compiled objects and found
     identical) complete in objdiff's report, with their data matched, and unmark the rest; the totals and
     categories are recounted from the units. objdiff's own data counts are kept under `zkit_link` so a unit that
     stops linking gets them back. `ranges` (unit name without extension -> section -> original [start, end)
     intervals, as the report addresses them) is recorded in each section's metadata: objdiff gives a section one
-    address, which places a unit's later pieces of it wrongly. True when the report changed."""
+    address, which places a unit's later pieces of it wrongly. `objects` (unit name -> target and compiled object
+    paths) scores the zero-initialized sections objdiff left unpaired (`lone_bss_score`). True when the report
+    changed."""
     report = load(path)
     before = json.dumps(report, sort_keys=True)
     names = set(linked)
@@ -495,6 +560,8 @@ def apply_link(path: Path, linked: list[str],
                         section.pop("fuzzy_match_percent", None)
                     else:
                         section["fuzzy_match_percent"] = value
+        if objects:
+            _score_lone_bss(unit, objects)
         meta.pop("complete", None)
         for key in ("complete_code", "complete_data", "complete_units"):
             own.pop(key, None)
