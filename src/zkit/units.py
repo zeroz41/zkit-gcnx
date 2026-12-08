@@ -407,15 +407,36 @@ def _table_joins(program: Program, ev: Evidence) -> list[tuple[int, int, str]]:
     return out
 
 
+def _address_points_stored(program: Program, formed: set[int]) -> set[int]:
+    """Switch: .data objects whose address point (16 bytes in) a function stores at offset 0 of its object without
+    any instruction forming that point alone: `adrp x8, page; add x8, x8, #lo; add x8, x8, #16; str x8, [x0]`, the
+    two-step way a constructor or destructor installs a table whose start it also needs."""
+    if program.platform.name != "switch":
+        return set()
+    from .aarch64 import object_stores, THIS
+    starts = {o.address for o in program.objects if o.section == ".data" and o.size >= 24
+              and o.address in formed and o.address + 16 not in formed}
+    out: set[int] = set()
+    for i, rows in program.refs.items():
+        if not any(kind == "addr" and a in starts for _, a, kind in rows):
+            continue
+        f = program.functions[i]
+        for row in object_stores(program.platform.words(program.image, f.address, f.size), f.address):
+            if row[0] == "store" and row[2] == THIS and row[3] == 0 and row[4] - 16 in starts:
+                out.add(row[4] - 16)
+    return out
+
+
 def _class_tables(program: Program) -> dict[int, list[int]]:
     """Itanium: each class table in .data (its start) -> the function addresses its slots hold."""
     from .itanium import _groups
     formed = {address for rows in program.refs.values() for _, address, kind in rows if kind == "addr"}
+    stored = _address_points_stored(program, formed)
     holders: dict[int, list[int]] = {}
     for o in program.objects:                          # a table's start: its name, or code forming its address
         if o.section != ".data":                       # point, 16 bytes in (one object, or two at that point)
             continue
-        if o.name.startswith("_ZTV") or o.size >= 24 and o.address + 16 in formed:
+        if o.name.startswith("_ZTV") or o.size >= 24 and (o.address + 16 in formed or o.address in stored):
             start, size = o.address, o.size
         elif o.address in formed and o.address - 16 not in holders and \
                 (head := program.object_at(o.address - 16)) is not None and head.address == o.address - 16:
@@ -690,6 +711,7 @@ def _out_of_line_calls(program: Program, ev: Evidence) -> None:
     cheap = INLINED * threshold
     held = {pointee for _, pointee in program.pointers}
     functions = program.functions
+    kept = _structors_kept(program, cheap)
     costs: dict[int, tuple[int, bool] | None] = {}  # (cost, only below the threshold); None: recursive
     for caller, callees in program.calls.items():
         for callee in callees:
@@ -704,11 +726,47 @@ def _out_of_line_calls(program: Program, ev: Evidence) -> None:
                 continue
             cost, beyond = costs[callee]
             if callee == caller or cost > cheap and not beyond or function.address in held \
-                    or abs(callee - caller) > TAIL_REACH:
+                    or abs(callee - caller) > TAIL_REACH or callee in kept:
                 continue
             lo, hi = min(caller, callee) + 1, max(caller, callee)
             (ev.beyond if beyond else ev.apart).append(
                 (lo, hi, f"{functions[caller].name} calls {function.name} ({function.size} bytes) without inlining it"))
+
+
+def _structors_kept(program: Program, cheap: float) -> set[int]:
+    """Switch: the structors a compiler that keeps them out of line leaves as calls within their own file, as the
+    functions installing a class table (storing its address point at offset 0 of their object: a constructor or
+    destructor); empty when the image shows no such compiler. The sign is the deleting destructor (a table's
+    second slot) calling the cheap complete one (its first) out of line: an inliner that inlines cheap callees
+    leaves almost none (1 of 955 pairs in a -O3 build with no such rule), one that keeps structors out of line
+    leaves hundreds (269 of 938 in another, against a probe of its compiler: an out-of-line complete-object
+    constructor or destructor stays a call from any function of its file, however small)."""
+    from .aarch64 import object_stores, THIS
+    tables = _class_tables(program)
+    index = {f.address: i for i, f in enumerate(program.functions)}
+    pairs = called = 0
+    for slots in tables.values():
+        if len(slots) < 2 or slots[0] not in index or slots[1] not in index:
+            continue
+        whole, deleting = index[slots[0]], index[slots[1]]
+        made = program.calls.get(whole, ())
+        f = program.functions[whole]
+        if f.size <= 8 or INLINE_INSTRUCTION * max(f.size // 4 - len(made), 0) + INLINE_CALL * len(made) > cheap:
+            continue
+        pairs += 1
+        called += whole in program.calls.get(deleting, ())
+    if not pairs or called * 20 < pairs:
+        return set()
+    points = {start + 16 for start in tables}
+    out: set[int] = set()
+    for i, rows in program.refs.items():
+        if not any(kind == "addr" and (a in points or a + 16 in points) for _, a, kind in rows):
+            continue
+        f = program.functions[i]
+        if any(row[0] == "store" and row[2] == THIS and row[3] == 0 and row[4] in points
+               for row in object_stores(program.platform.words(program.image, f.address, f.size), f.address)):
+            out.add(i)
+    return out
 
 
 CXX_NAMES = ("_Z", "__cxa_", "__gxx_", "_GLOBAL__", "__cxx_")   # names only C++ code defines or reaches (Itanium ABI)
