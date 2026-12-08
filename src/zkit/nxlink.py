@@ -27,6 +27,7 @@ prove (clang merges a unit's string literals with every other unit's, so objdiff
 
 from __future__ import annotations
 
+import bisect
 import collections
 import hashlib
 import json
@@ -209,6 +210,7 @@ class Linker:
             self.imported[name].append(slot)
         from .build import settings
         self.relax = bool((settings(self.config) or {}).get("relax"))   # the original's linker relaxed pairs
+        self.starts = sorted({a for found in self.addresses.values() for a in found})   # where a name starts
 
     # reading the original
 
@@ -217,6 +219,11 @@ class Linker:
 
     def segment(self, address: int):
         return self.module.segment_at(address)
+
+    def named(self, low: int, high: int) -> bool:
+        """Whether a name of the original starts inside [low, high)."""
+        at = bisect.bisect_left(self.starts, low)
+        return at < len(self.starts) and self.starts[at] < high
 
     # resolving one relocation
 
@@ -851,6 +858,8 @@ def _cover(linker: Linker, obj: _Object, result: UnitLink, placed: dict | None =
             merged[-1][1] = max(merged[-1][1], end)
         else:
             merged.append([start, end])
+    # where each of the unit's placed sections starts, and the alignment its object asks of that address
+    aligned = {item.address: item.section.align for (unit, _), item in placed.items() if unit == obj.unit}
     for start, end in obj.ranges:
         if _covers(linker, (start, end), ".eh_frame"):
             continue
@@ -868,10 +877,18 @@ def _cover(linker: Linker, obj: _Object, result: UnitLink, placed: dict | None =
         for low, high in holes:
             segment = linker.segment(low)
             content = linker.original[low:high] if segment is not None and segment.name != "bss" else bytes(0)
-            if high - low >= PADDING or any(content):
+            if any(content) or high - low >= PADDING and not (_aligns(low, high, aligned.get(high, 0))
+                                                              and not linker.named(low, high)):
                 result.gaps.append(f"{linker.platform.text(low)}..{linker.platform.text(high)} ({high - low} bytes) "
                                    "not from the compiled object")
     result.linked = not result.problems and not result.gaps
+
+
+def _aligns(low: int, high: int, alignment: int) -> bool:
+    """Whether zero bytes from `low` up to `high`, where a placed section asking for `alignment` starts, can be the
+    padding that alignment puts before it (a function with a loop aligned to 32 bytes is itself aligned to 32; the
+    caller also asks that no name of the original starts in them, which would make them an object the unit lacks)."""
+    return alignment > 1 and high % alignment == 0 and high - low < alignment
 
 
 def _reachable(obj: _Object, placed: dict) -> set[int]:

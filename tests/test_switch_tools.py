@@ -363,6 +363,36 @@ class SwitchToolTests(unittest.TestCase):
         self.assertEqual(len(placed), 1)
         self.assertIn("after the 8 bytes before it", result.problems[0])
 
+    def test_zero_bytes_up_to_a_placed_sections_alignment_are_padding_not_a_gap(self):
+        """Zero bytes before a placed section, up to the alignment its object asks of it (32 for a function whose loop
+        is aligned to 32), are the padding the link put there: no gap, however many there are. The same run is a gap
+        before a section that asks less, or where a name of the original starts (an object the unit lacks)."""
+        from types import SimpleNamespace
+        from zkit import nxlink
+        from zkit.elf import Section
+        code = nxlink.SHF_ALLOC | nxlink.SHF_EXECINSTR
+        first = Section(1, ".text.a", 1, code, 0, 0, 0x0C, 0, 0, 0, 16)
+        original = bytes([1] * 0x0C + [0] * 0x14 + [1] * 0x10)          # a at 0x100, 20 zero bytes, b at 0x120
+        image = bytearray(0x100) + bytearray(original)
+
+        def cover(starts, align):
+            second = Section(2, ".text.b", 1, code, 0, 0, 0x10, 0, 0, 0, align)
+            elf = SimpleNamespace(sections=[Section(0, "", 0, 0, 0, 0, 0, 0, 0, 0), first, second], symbols=[],
+                                  relocations=lambda s: [])
+            linker = SimpleNamespace(original=image, segment=lambda a: SimpleNamespace(name="text"),
+                                     platform=SimpleNamespace(text=hex), module=SimpleNamespace(tables={}),
+                                     named=lambda low, high: any(low <= a < high for a in starts))
+            obj = SimpleNamespace(elf=elf, unit="u.cpp", whole=True, ranges=[(0x100, 0x130)], discarded={})
+            placed = {("u.cpp", 1): nxlink.Placed(first, 0x100, bytearray(), "u.cpp", "name"),
+                      ("u.cpp", 2): nxlink.Placed(second, 0x120, bytearray(), "u.cpp", "name")}
+            result = nxlink.UnitLink("u.cpp", True, covered=[(0x100, 0x10C), (0x120, 0x130)])
+            nxlink._cover(linker, obj, result, placed)
+            return result.gaps
+
+        self.assertEqual(cover([0x100, 0x120], 32), [])
+        self.assertIn("(20 bytes) not from the compiled object", cover([0x100, 0x120], 16)[0])
+        self.assertTrue(cover([0x100, 0x110, 0x120], 32))
+
     def read(self, address, kind=None, **options):
         from zkit.inspect_dol import read_data
         return read_data(self.project, "t", address, kind, **options)
