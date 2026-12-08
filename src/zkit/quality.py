@@ -782,7 +782,10 @@ def local_decl_debt(text: str, source: _Source | None = None) -> tuple[list[tupl
             if found is None or found[0] in _NOT_A_NAME or _MACRO_NAME.fullmatch(found[0]):
                 continue
             name, function = found
-            if initialized or not (function or extern):
+            # A qualified name outside its class or namespace can only be defined there (C++ allows no prototype of
+            # `X::f` and no `extern` of `X::v` outside X): `T X::v("x", &y);` is a static member direct-initialized.
+            qualified = bool(re.search(r"::\s*" + re.escape(name) + r"\s*(?:\(|\[|$)", piece))
+            if initialized or qualified or not (function or extern):
                 defined.add(name)
             elif not (under_c or single_c or (function and internal)):
                 declared.append((lead, name, " ".join(head.split())[:80]))

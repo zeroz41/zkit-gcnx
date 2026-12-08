@@ -602,6 +602,14 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(quality.count(text, catalog, rel="include/enemy.h")["local_decl"], 0)   # a header's job
         self.assertEqual([f for f in quality.findings(text, catalog) if f["key"] == "local_decl"], [])
 
+    def test_qualified_file_scope_declarations_are_definitions(self):
+        """A qualified name at file scope with no body is a definition (a static member or namespace variable
+        initialized in parentheses), never a prototype; an unqualified one still is."""
+        text = ('#include "rtti.h"\nRTTI Child::m_rtti("Child", &Base::m_rtti, nullptr);\n'
+                'ns::Table ns::g_table(4, 8);\nint Child::s_counts[3];\nvoid heap_free(void *);\n')
+        self.assertEqual(quality.local_decl_debt(text)[0], [(5, "void heap_free(void *)")])
+        self.assertEqual(quality.count(text, quality.patterns())["local_decl"], 1)
+
     def test_address_comments_need_the_image(self):
         image = (0x8000C000, 0x805E1224)
         text = ("// moved from 0x8043E828\nu32 mask = 0x80000000; // 0x80000000 is the sign bit\n"
