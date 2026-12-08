@@ -1,12 +1,15 @@
 import support  # noqa: F401  (isolates config, cache and state)
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 from zkit import objects
-from zkit.elf import Elf
+from zkit.elf import Elf, Recent
 
 CLANG = shutil.which("clang")
 TARGETS = {"aarch64": "aarch64-none-elf", "ppc": "powerpc-unknown-eabi"}
@@ -204,6 +207,52 @@ class ObjectTests(unittest.TestCase):
             diff = objects.function_diff(original, built(tag, name, count, index), "get")
             self.assertTrue(diff["reloc_only"] and not diff["exact"], (tag, diff))
 
+
+
+def header_only(path: Path) -> Path:
+    """A 64-bit little-endian AArch64 relocatable object with no sections."""
+    path.write_bytes(b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
+                     + struct.pack("<HHIQQQIHHHHHH", 1, 183, 1, 0, 0, 0, 0, 64, 0, 0, 64, 0, 0))
+    return path
+
+
+class SharedCacheTests(unittest.TestCase):
+    def test_recent_keeps_the_most_recently_used(self):
+        recent = Recent(2)
+        recent.put("a", 1), recent.put("b", 2)
+        self.assertEqual(recent.get("a"), 1)          # now newer than b
+        recent.put("c", 3)
+        self.assertEqual((recent.get("a"), recent.get("b"), recent.get("c"), len(recent)), (1, None, 3, 2))
+
+    def test_objects_load_from_parallel_jobs(self):
+        """`sweep --jobs N` scores candidates in threads, each reading its own object through the shared caches of
+        `Elf.load` and `objects.as_linked`: more objects than either keeps, read by threads switching as often
+        as they can, never fail (an eviction racing a look-up raised KeyError or 'dictionary changed size during
+        iteration')."""
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        errors: list[str] = []
+        with tempfile.TemporaryDirectory() as temp:
+            paths = [header_only(Path(temp) / f"o{i}.o") for i in range(32)]
+
+            def job(first: int) -> None:
+                try:
+                    for _ in range(100):
+                        for path in paths[first::4]:
+                            for elf in (objects.as_linked(path, {"imported"}), Elf.load(path)):
+                                if elf.path != str(path):
+                                    errors.append(f"{elf.path} read for {path}")
+                except Exception as error:   # noqa: BLE001  (the failure under test)
+                    errors.append(repr(error))
+            try:
+                threads = [threading.Thread(target=job, args=(k,)) for k in range(8)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+            finally:
+                sys.setswitchinterval(interval)
+        self.assertEqual(errors, [])
 
 
 class CandidateCommandTests(unittest.TestCase):

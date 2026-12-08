@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import collections
 import struct
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,8 +52,40 @@ class Relocation:
     addend: int
 
 
-_LOADED: "collections.OrderedDict[tuple, Elf]" = collections.OrderedDict()
-_LOADED_KEEP = 8
+class Recent:
+    """The last `keep` values made, by key, the most recently used kept. Shared by threads (`sweep` scores its
+    jobs' objects in parallel), so the lock covers each look-up and insertion with its eviction, never the work
+    that makes a value: jobs parse different objects at once, and two that miss the same key both make it (the
+    later one is kept)."""
+
+    def __init__(self, keep: int):
+        self.keep = keep
+        self._table: collections.OrderedDict = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        """The value kept for `key`, now the most recent (None: none kept)."""
+        with self._lock:
+            value = self._table.get(key)
+            if value is not None:
+                self._table.move_to_end(key)
+            return value
+
+    def put(self, key, value):
+        """Keep `value` for `key` (dropping the least recently used beyond `keep`); returns it."""
+        with self._lock:
+            self._table[key] = value
+            self._table.move_to_end(key)
+            while len(self._table) > self.keep:
+                self._table.popitem(last=False)
+        return value
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._table)
+
+
+_LOADED = Recent(8)
 
 
 class Elf:
@@ -98,14 +131,9 @@ class Elf:
             key = None
         cached = _LOADED.get(key) if key else None
         if cached is not None:
-            _LOADED.move_to_end(key)
             return cached
         elf = cls(Path(path).read_bytes(), str(path))
-        if key:
-            _LOADED[key] = elf
-            while len(_LOADED) > _LOADED_KEEP:
-                _LOADED.popitem(last=False)
-        return elf
+        return _LOADED.put(key, elf) if key else elf
 
     def _string(self, table_offset: int, index: int) -> str:
         end = self.raw.find(b"\0", table_offset + index)

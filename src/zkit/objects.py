@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .elf import Elf, Section, Symbol, with_got_loads_relaxed
+from .elf import Elf, Recent, Section, Symbol, with_got_loads_relaxed
 from .project import Project
 
 # Sections that never carry the program: compiler notes, debug info, line tables, address-significance tables.
@@ -403,7 +403,7 @@ def relaxed_imports(project: Project, target: str) -> set[str] | None:
     return set(got_imports(_dol(project, target)).values())
 
 
-_RELAXED: dict[tuple, Elf] = {}
+_RELAXED = Recent(8)
 
 
 def as_linked(path: Path, imports: set[str] | None) -> Elf:
@@ -413,12 +413,11 @@ def as_linked(path: Path, imports: set[str] | None) -> Elf:
         return Elf.load(path)
     stat = path.stat()
     key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size, frozenset(imports))
-    if key not in _RELAXED:
-        raw, changed = with_got_loads_relaxed(path.read_bytes(), imports)
-        while len(_RELAXED) >= 8:
-            _RELAXED.pop(next(iter(_RELAXED)))
-        _RELAXED[key] = Elf(raw, str(path)) if changed else Elf.load(path)
-    return _RELAXED[key]
+    cached = _RELAXED.get(key)
+    if cached is not None:
+        return cached
+    raw, changed = with_got_loads_relaxed(path.read_bytes(), imports)
+    return _RELAXED.put(key, Elf(raw, str(path)) if changed else Elf.load(path))
 
 
 def function_diff(target_path: Path, base_path: Path, name: str, base_name: str | None = None,
