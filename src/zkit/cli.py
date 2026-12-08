@@ -292,7 +292,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--map", type=Path, nargs="?", const=Path(), metavar="FILE",
                    help="take units, names and sizes from a CodeWarrior linker map of another build of the same "
                         "code wherever it lines up (no FILE: the maps that came with the original's disc)")
-    c.add_argument("--write", action="store_true", help="with --map: rewrite the target's splits.txt and symbols.txt")
+    c.add_argument("--write", action="store_true", help="with --map: rewrite the target's splits.txt and symbols.txt; "
+                   "with --check: write its data claims and boundary moves into the splits.txt and the data objects it "
+                   "cuts (where a relative table's entries land inside one) into the symbols.txt")
     c.add_argument("--limit", type=int, default=30)
     c = add("fold", help="Fold split units that are one source file: `plan` the groups the original's shared data "
                          "proposes (with the units between them, two-file evidence and data to extend over), `check` "
@@ -935,7 +937,7 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
                                           else None, args.write)
             return data, render.map_adoption(data)
         if args.check:
-            data = units.check_project(project, target, args.limit)
+            data = units.check_project(project, target, args.limit, args.write)
             return data, render.units_check(data)
         data = units.propose_project(project, target)
         if args.splits:

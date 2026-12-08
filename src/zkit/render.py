@@ -1224,7 +1224,8 @@ def units_proposal(data: dict, limit: int = 30) -> str:
 
 def units_check(data: dict) -> str:
     out = [f"{data['folds_total']} folds, {data['splits_total']} splits, {data['claims_total']:,} data claims "
-           f"({data['claimed_bytes']:,} bytes), {data.get('moves_total', 0)} data boundaries to move"]
+           f"({data['claimed_bytes']:,} bytes), {data.get('moves_total', 0)} data boundaries to move, "
+           f"{len(data.get('cuts', []))} data objects to cut"]
     for r in data.get("linker", ()):
         out.append(f"linker code in a unit: {r['unit']} holds {r['functions']} of the linker's stubs (.plt): no "
                    "source makes them; drop them from the unit")
@@ -1244,6 +1245,12 @@ def units_check(data: dict) -> str:
         out += [f"  {r['section']} {r['start']}-{r['end']} ({r['objects']} objects): {r['from']} -> {r['unit']}"
                 for r in data["moves"]]
     out.append("limits: " + data["limits"])
+    if data.get("cuts"):
+        out.append("cuts (data objects a relative table's entries reach inside; the lowest entry starts its own):")
+        out += [f"  {r['address']} {r['inside']}+0x{int(r['address'], 16) - int(r['inside_address'], 16):X} "
+                f"(size 0x{r['size']:X}) <- {r['function']}" for r in data["cuts"]]
+    if data.get("written"):
+        out.append("wrote " + ", ".join(data["written"]))
     return "\n".join(out)
 
 

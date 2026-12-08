@@ -1306,3 +1306,62 @@ class RelativeTableTests(unittest.TestCase):
         owners = [unit["unit"] for unit in units.propose(program)["units"] for row in unit["data"]
                   if row["section"] == ".rodata" and row["start_key"] <= types < row["end_key"]]
         self.assertEqual(owners, ["game/b.cpp"])
+
+    def _merged(self, name: str = "") -> tuple[Program, int, int, int]:
+        """The program with the symbols' one object covering the 8 bytes before s_types and s_types itself
+        (named `name`, else for its address), and the rest of the read-only data each its own."""
+        types, weights = self.at["_ZZ4pickjE7s_types"].value, self.at["_ZZ6weightjE9s_weights"].value
+        table = weights + 24
+        start = types - 8
+        symbols = [Symbol(f"fn_{a:08X}", ".text", a, "function", size, "global") for a, size in self.module.functions()]
+        symbols += [Symbol(name or f"lbl_{start:08X}", ".rodata", start, "object", types + 40 - start, "global"),
+                    Symbol(f"lbl_{weights:08X}", ".rodata", weights, "object", 24, "global"),
+                    Symbol(f"lbl_{table:08X}", ".rodata", table, "object", 36, "global")]
+        program = Program.from_symbol_list(Switch(), self.module, symbols)
+        program.cflags = ["-fPIC"]
+        return program, start, types, weights
+
+    def test_an_object_a_relative_table_reaches_only_past_its_start_is_cut_at_the_lowest_entry(self):
+        program, start, types, _ = self._merged()
+        cuts = units.relative_cuts(program)
+        text = program.platform.text
+        self.assertEqual([(c["address"], c["size"], c["inside"]) for c in cuts],
+                         [(text(types), 40, f"lbl_{start:08X}")])   # one cut, the other entries are its elements
+        cut = units.with_cuts(program, cuts)
+        self.assertEqual((cut.object_at(start).size, cut.object_at(types).address), (8, types))
+        named, *_ = self._merged("_ZN4game6s_headE")
+        self.assertEqual(units.relative_cuts(named), [])           # a recovered name's size is its symbol's
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "symbols.txt"
+            path.write_text(f"lbl_{start:08X} = .rodata:0x{start:08X}; // type:object size:0x30 scope:global align:8\n"
+                            "other = .rodata:0x00000001; // type:object size:0x1 scope:global\n", encoding="utf-8")
+            units.write_cuts(path, cuts)
+            self.assertEqual(path.read_text(encoding="utf-8").splitlines(), [
+                f"lbl_{start:08X} = .rodata:0x{start:08X}; // type:object size:0x8 scope:global align:8",
+                f"lbl_{text(types)[2:]} = .rodata:0x{types:08X}; // type:object size:0x28 scope:global",
+                "other = .rodata:0x00000001; // type:object size:0x1 scope:global"])
+
+    def test_a_read_only_static_only_another_units_table_reaches_moves_to_that_unit(self):
+        program, start, types, weights = self._merged()
+        program = units.with_cuts(program, units.relative_cuts(program))
+        level, pick = self.at["_Z5leveli"].value, self.at["_Z4pickj"].value
+        code = sorted(a for a, _ in self.module.functions())
+        end = max(a + size for a, size in self.module.functions())
+        splits = [("game/a.cpp", ".text", code[0], pick), ("game/b.cpp", ".text", pick, end),
+                  ("game/a.cpp", ".rodata", start, types + 40), ("game/b.cpp", ".rodata", weights, weights + 60)]
+        text = program.platform.text
+        result = units.check(program, splits)
+        self.assertEqual([(m["section"], m["start"], m["end"], m["from"], m["unit"]) for m in result["moves"]],
+                         [(".rodata", text(types), text(types + 40), "game/a.cpp", "game/b.cpp")])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "splits.txt"
+            path.write_text("game/a.cpp:\n"
+                            f"\t.text        start:0x{code[0]:08X} end:0x{pick:08X}\n"
+                            f"\t.rodata      start:0x{start:08X} end:0x{types + 40:08X}\n\n"
+                            "game/b.cpp:\n"
+                            f"\t.text        start:0x{pick:08X} end:0x{end:08X}\n"
+                            f"\t.rodata      start:0x{weights:08X} end:0x{weights + 60:08X}\n", encoding="utf-8")
+            units.write_check(path, [], result["moves"], int(text(0), 16))
+            from zkit.gc import read_splits
+            self.assertEqual(sorted(r for r in read_splits(path) if r[1] == ".rodata"),
+                             [("game/a.cpp", ".rodata", start, types), ("game/b.cpp", ".rodata", types, weights + 60)])

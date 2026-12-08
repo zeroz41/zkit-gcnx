@@ -53,6 +53,7 @@ POOL_BYTES = 0x400  # bytes: and the two literals no farther apart than one unit
 LITERAL_SIZES = range(1, 65)
 LITERAL_SECTIONS = (".sdata2", ".rodata", ".data")
 WRITABLE_SECTIONS = (".data", ".bss", ".sdata", ".sbss")
+READ_ONLY_SECTIONS = (".rodata",)   # a Switch module's read-only data: a file's static, when it is not a string
 WINDOW = 24         # functions on each side of a boundary whose references decide where it goes
 FILL_FUNCTIONS, FILL_BYTES = 48, 0x8000  # between two functions of one file, fill only a gap this small
 SOURCE = re.compile(r"\.(c|cc|cp|cpp|cxx|h|hh|hpp|inl|inc)$", re.I)
@@ -243,27 +244,44 @@ def _direct_reach(program: Program, users, skip: set[int], merged=None, found=No
     apart (`boundaries`) where the code in the span cites its file (`_cited_reach`); its own citations still do.
     `merged` (`_merged_users`): the functions reaching an object at an offset from another one's address they form,
     one block of a file's statics: its users too. `found` gets every object so formed (however near its users) and
-    its functions."""
+    its functions. Read-only data (a constant object no data points to and not a string, whose address the code
+    forms itself, or reaches as a relative table's entry) goes to `found` only: such a file's static.
+    """
     if program.platform.name != "switch" or not got_globals(program.cflags):
         return []
     merged = merged or {}
-    from .aarch64 import track_addresses
+    from .aarch64 import track_addresses, relative_references
+    from .nxdata import int32_reader
+    read32 = int32_reader(program.image)
     formed: dict[int, list[int]] = {}             # function index -> the addresses its code forms itself
 
     def direct(o: DataObject, fs) -> bool:        # `_formed_directly`, each function's code read once
         for i in fs:
             if i not in formed:
                 f = program.functions[i]
-                formed[i] = [a for a, _ in track_addresses(program.platform.words(program.image, f.address, f.size),
-                                                           f.address, None).values()]
+                words = program.platform.words(program.image, f.address, f.size)
+                formed[i] = [a for a, _ in track_addresses(words, f.address, None).values()]
+                formed[i] += [a for _, a in relative_references(words, f.address, read32, getattr(program, "_extent", None))]
             if not any(o.address <= a < o.address + max(o.size, 1) for a in formed[i]):
                 return False
         return True
+    pointed: set[int] | None = None               # read-only objects data points to (a table's entries)
+
+    def held(o: DataObject) -> bool:
+        nonlocal pointed
+        if pointed is None:
+            pointed = {o.address for o in map(program.object_at, (t for _, t in program.pointers)) if o is not None}
+        return o.address in pointed
     out = []
     for o in set(users) | set(merged):
         fs = users.get(o, set())
         every = fs | merged.get(o, set())
-        if o.section not in WRITABLE_SECTIONS or o.address in skip or not every:
+        if o.address in skip or not every:
+            continue
+        if o.section not in WRITABLE_SECTIONS:
+            if found is not None and o.section in READ_ONLY_SECTIONS and not held(o) \
+                    and not _string(program, o) and direct(o, fs):
+                found[o] = every
             continue
         wide = len(every) >= 2 and max(every) - min(every) > TIGHT
         if (wide or found is not None) and direct(o, fs):
@@ -272,6 +290,17 @@ def _direct_reach(program: Program, users, skip: set[int], merged=None, found=No
             if found is not None:
                 found[o] = every
     return sorted(out)
+
+
+def _string(program: Program, o: DataObject) -> bool:
+    """A NUL-terminated run of printable bytes (a literal the linker may merge with another unit's)."""
+    try:
+        raw = program.read(o.address, max(o.size, 1))
+    except ValueError:
+        return False
+    text = raw.rstrip(b"\0")
+    return o.data == "string" or (bool(text) and len(text) < len(raw) and all(0x20 <= b < 0x7F or b in (9, 10, 13)
+                                                                            for b in text))
 
 
 def _merged_users(program: Program) -> dict[DataObject, set[int]]:
@@ -2209,15 +2238,168 @@ def propose_project(project, target: str | None = None) -> dict[str, Any]:
     return {"target": target, **propose(Program.from_project(project, target))}
 
 
-def check_project(project, target: str | None = None, limit: int = 60) -> dict[str, Any]:
+def check_project(project, target: str | None = None, limit: int = 60, write: bool = False) -> dict[str, Any]:
+    """`check` for a target's splits.txt, with the data objects `relative_cuts` finds cut first. `write`: the cuts
+    go into its symbols file and the claims and moves into its splits file (folds and splits stay proposals)."""
     from .bridge import default_target
     from .gc import read_splits
     target = default_target(project, target)
     config = project.target(target)
     if not config.get("splits"):
         raise ValueError(f"Target {target} has no `splits` file to check (a splits.txt)")
-    rows = read_splits(project.file(config["repository"], config["splits"]))
-    return {"target": target, **check(Program.from_project(project, target), rows, limit)}
+    splits = project.file(config["repository"], config["splits"])
+    rows = read_splits(splits)
+    program = Program.from_project(project, target)
+    cuts = relative_cuts(program)
+    if cuts:
+        program = with_cuts(program, cuts)
+    data = {"target": target, **check(program, rows, 1 << 30 if write else limit), "cuts": cuts}
+    if write:
+        written = [str(write_check(splits, data["claims"], data["moves"], int(program.platform.text(0), 16)))]
+        if cuts and config.get("symbols"):
+            written.append(str(write_cuts(project.file(config["repository"], config["symbols"]), cuts)))
+        data["written"] = written
+        for key in ("claims", "moves", "folds", "splits"):
+            data[key] = data[key][:limit]
+    return data
+
+
+def relative_cuts(program: Program) -> list[dict[str, Any]]:
+    """Switch: a relative lookup table's entries (`aarch64.relative_references`) are the addresses of the objects
+    the original switch table pointed to. Where every entry one table holds inside a data object lies past that
+    object's start, the symbols merged objects: the lowest entry starts one of its own. Only an object named for its
+    address is cut (a recovered name's size is its symbol's), and not at a string's tail (a suffix the linker
+    shares with a longer string). {address, size, section, inside (the object cut), function}."""
+    if program.platform.name != "switch":
+        return []
+    from .aarch64 import relative_references
+    from .nxdata import int32_reader
+    from .score import placeholder
+    read32, text = int32_reader(program.image), program.platform.text
+    lowest: dict[int, tuple[int, str]] = {}
+    for f in program.functions:
+        try:
+            words = program.platform.words(program.image, f.address, f.size)
+        except ValueError:
+            continue
+        reached: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+        for pc, address in relative_references(words, f.address, read32, program._extent):
+            o = program.object_at(address)
+            if o is not None:
+                reached[(pc, o.address)].append(address)
+        for (pc, start), addresses in reached.items():
+            first, o = min(addresses), program.object_at(start)
+            if first == start or not placeholder(o.name):
+                continue
+            try:
+                if 0x20 <= program.read(first - 1, 1)[0] < 0x7F:
+                    continue
+            except ValueError:
+                continue
+            if first not in lowest:
+                lowest[first] = (start, f.name)
+    out = []
+    for address, (start, function) in sorted(lowest.items()):
+        o = program.object_at(start)
+        end = min([a for a in lowest if address < a < o.address + o.size] + [o.address + o.size])
+        out.append({"address": text(address), "size": end - address, "section": o.section, "inside": o.name,
+                    "inside_address": text(start), "function": function})
+    return out
+
+
+def _cut_points(cuts: list[dict[str, Any]], base: int) -> dict[int, list[int]]:
+    points: dict[int, list[int]] = collections.defaultdict(list)
+    for c in cuts:
+        points[int(c["inside_address"], 16) - base].append(int(c["address"], 16) - base)
+    return points
+
+
+def with_cuts(program: Program, cuts: list[dict[str, Any]]) -> Program:
+    """The program with each cut object ending at its first cut and an object (`lbl_<address>`) per cut."""
+    text = program.platform.text
+    points = _cut_points(cuts, int(text(0), 16))
+    objects = []
+    for o in program.objects:
+        if o.address not in points:
+            objects.append(o)
+            continue
+        edges = [o.address] + sorted(points[o.address]) + [o.address + o.size]
+        objects.append(DataObject(o.address, edges[1] - o.address, o.name, o.section, o.scope, o.data))
+        objects += [DataObject(a, b - a, f"lbl_{text(a)[2:]}", o.section, "global") for a, b in zip(edges[1:], edges[2:])]
+    return program.derived(None, sorted(objects, key=lambda o: o.address))
+
+
+def write_cuts(path: Path, cuts: list[dict[str, Any]]) -> Path:
+    """The cuts written into a symbols.txt: the cut object's line gets its new size and each new object's line
+    follows it; every other line stays as it is."""
+    from .gc import SYMBOL_LINE
+    by_inside = collections.defaultdict(list)
+    for c in cuts:
+        by_inside[c["inside"]].append(c)
+    lines = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = SYMBOL_LINE.match(line.strip())
+        rows = by_inside.get(match["name"]) if match else None
+        if not rows:
+            lines.append(line)
+            continue
+        rows = sorted(rows, key=lambda c: int(c["address"], 16))
+        start = int(match["address"], 16)
+        first = int(rows[0]["address"], 16) - int(rows[0]["inside_address"], 16) + start
+        lines.append(re.sub(r"\bsize:0x[0-9A-Fa-f]+", f"size:0x{first - start:X}", line))
+        for c in rows:
+            at = int(c["address"], 16) - int(c["inside_address"], 16) + start
+            lines.append(f"lbl_{c['address'][2:]} = {match['section']}:0x{at:08X}; // type:object "
+                         f"size:0x{c['size']:X} scope:global")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def write_check(path: Path, claims: list[dict[str, Any]], moves: list[dict[str, Any]], base: int) -> Path:
+    """`check`'s claims and moves written into a splits.txt: a move's run is cut off the edge of the range holding
+    it, and each claim or run joins its unit's range of that section it touches, or becomes a range of its own in
+    address order; every other line stays as it is."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    pattern = re.compile(r"(\s+)(\.\S+)(\s+)start:0x([0-9A-Fa-f]+) end:0x([0-9A-Fa-f]+)(.*)")
+
+    def line(m, lo: int, hi: int) -> str:
+        return f"{m[1]}{m[2]}{m[3]}start:0x{lo:08X} end:0x{hi:08X}{m[6]}"
+
+    def give(unit: str, section: str, lo: int, hi: int) -> None:
+        i = lines.index(f"{unit}:") + 1
+        last = None
+        while i < len(lines) and lines[i][:1].isspace():
+            m = pattern.fullmatch(lines[i])
+            if m and m[2] == section:
+                a, b = int(m[4], 16), int(m[5], 16)
+                if b == lo or a == hi:
+                    lines[i] = line(m, min(a, lo), max(b, hi))
+                    return
+                if a > lo:
+                    break
+                last = i
+            i += 1
+        at = i if last is None or i < len(lines) and pattern.fullmatch(lines[i]) else last + 1
+        lines.insert(at, f"\t{section:<12} start:0x{lo:08X} end:0x{hi:08X}")
+    for move in moves:
+        lo, hi = int(move["start"], 16) - base, int(move["end"], 16) - base
+        unit = None
+        for i, text in enumerate(lines):
+            if text and not text[0].isspace():
+                unit = text.rstrip(":")
+            m = pattern.fullmatch(text)
+            if unit == move["from"] and m and m[2] == move["section"] and int(m[4], 16) <= lo and hi <= int(m[5], 16):
+                a, b = int(m[4], 16), int(m[5], 16)
+                lines[i] = line(m, hi, b) if a == lo else line(m, a, lo)
+                break
+        else:
+            continue
+        give(move["unit"], move["section"], lo, hi)
+    for claim in claims:
+        lo = int(claim["address"], 16) - base
+        give(claim["unit"], claim["section"], lo, lo + max(claim["size"], 1))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
 
 
 def linker_code(program: Program) -> set[int]:
@@ -3271,14 +3453,14 @@ class Units:
         return None
 
 
-def _file_statics(ev: Evidence) -> list[tuple[DataObject, set[int]]]:
+def _file_statics(ev: Evidence, sections: tuple[str, ...] = WRITABLE_SECTIONS) -> list[tuple[DataObject, set[int]]]:
     """The `_direct_reach` objects (`ev.static_users`) no name declares a global: a name of internal linkage, a
     compiler local's or none (a placeholder). A named global formed directly may be hidden, a library's or a
     class's static member its own file defines: where its users are says nothing of the file defining it."""
     from .analyze import _internal
     from .score import placeholder
-    return sorted(((o, fs) for o, fs in ev.static_users.items()
-                   if o.scope == "local" or _internal(o.name) or placeholder(o.name)), key=lambda r: r[0].address)
+    return sorted(((o, fs) for o, fs in ev.static_users.items() if o.section in sections
+                   and (o.scope == "local" or _internal(o.name) or placeholder(o.name))), key=lambda r: r[0].address)
 
 
 def _static_moves(program: Program, ev: Evidence, units: Units, unit_of: list, folds: list) -> tuple[list, list]:
@@ -3287,8 +3469,10 @@ def _static_moves(program: Program, ev: Evidence, units: Units, unit_of: list, f
     fold joins count as one) is that unit's, and the boundary is wrong. Moved as runs: the objects from it to the
     edge of the range holding it must all be such statics of the one unit, else the range is not cut (the evidence
     says only that the range is wrong). {unit, from, section, start, end, objects}, the start and end of the run;
-    and (object, unit, users) for such statics in no unit (claims)."""
-    statics = _file_statics(ev)
+    and (object, unit, users) for such statics in no unit (claims). Read-only data the same way: a constant formed
+    directly (or a relative table's entry) that is not a string and no data points to."""
+    sections = WRITABLE_SECTIONS + READ_ONLY_SECTIONS
+    statics = _file_statics(ev, sections)
     if not statics:
         return [], []
     root: dict[str, str] = {}
@@ -3312,8 +3496,7 @@ def _static_moves(program: Program, ev: Evidence, units: Units, unit_of: list, f
             owner[o.address] = unit
     if not owner:
         return [], reached
-    objects = sorted((o for o in getattr(program, "objects", ()) if o.section in WRITABLE_SECTIONS),
-                     key=lambda o: o.address)
+    objects = sorted((o for o in getattr(program, "objects", ()) if o.section in sections), key=lambda o: o.address)
     starts = [o.address for o in objects]
     text = program.platform.text
     out = []
