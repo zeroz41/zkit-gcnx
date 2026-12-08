@@ -443,6 +443,113 @@ def _moved(splits: list[tuple[str, str, int, int]], moves: list[dict[str, Any]],
     return [r for r in rows if r[2] < r[3]]
 
 
+def _installers(program: Program, tables: Iterable[int]) -> dict[int, list[int]]:
+    """Switch: each class table (its start) -> the indexes of the functions storing its address point (16 bytes in) at
+    offset 0 of their object (`this`): its class's constructors and destructors, in code order. The address formed
+    directly or read from the GOT (`load64`)."""
+    from .aarch64 import object_stores, THIS
+    starts = set(tables)
+    load64 = program.image.pointers.get
+    out: dict[int, list[int]] = collections.defaultdict(list)
+    for i, rows in sorted(program.refs.items()):
+        if not any(a in starts or a - 16 in starts for _, a, _ in rows):
+            continue
+        f = program.functions[i]
+        found = {row[4] - 16 for row in object_stores(program.platform.words(program.image, f.address, f.size),
+                                                       f.address, load64)
+                 if row[0] == "store" and row[2] == THIS and row[3] == 0 and row[4] - 16 in starts}
+        for table in found:
+            out[table].append(i)
+    return out
+
+
+def _table_head_moves(program: Program, units: Units, unit_of: list) -> list[dict[str, Any]]:
+    """Switch: a file's first data in a writable section is what its code first creates, and a class table is
+    created by the constructor storing it: a unit whose first .data range starts with a class table, installed by
+    a function of the unit's first .text range, has its file's code from that constructor on. The functions of the
+    range before it are the previous unit's (the one whose code ends where the range starts) when each one reaches
+    nothing of this unit (no call either way, none of its data, no member of a class its other functions are
+    members of) and something only the previous unit has: every caller there, data of its range, a function only it
+    calls, or a class its functions are members of. Any function before the constructor tied to neither unit keeps
+    the boundary (the evidence does not reach it). [{unit, from, section, start, end, objects}], as `_static_moves`."""
+    if program.platform.name != "switch":
+        return []
+    functions = program.functions
+    tables = _class_tables(program)
+    shared = _shared_data(program)
+    by_unit: dict[str, list[tuple[int, int, str]]] = collections.defaultdict(list)
+    for lo, hi, unit, section in units.ranges:
+        by_unit[unit].append((lo, hi, section))
+    objects = sorted(program.objects, key=lambda o: o.address)
+    starts = [o.address for o in objects]
+    heads = {}                                     # unit -> (its first .text range's start, the table, its start)
+    for unit, ranges in by_unit.items():
+        data = min((r for r in ranges if r[2] == ".data"), default=None)
+        code = min((r for r in ranges if r[2] == ".text"), default=None)
+        if data is None or code is None:
+            continue
+        k = bisect.bisect_left(starts, data[0])     # the range's first object (alignment padding before it)
+        if k < len(objects) and objects[k].address in tables and objects[k].address < data[1]:
+            heads[unit] = (code, objects[k].address)
+    if not heads:
+        return []
+    installers = _installers(program, {table for _, table in heads.values()})
+    stubs = linker_code(program)                   # a module's PLT stubs: no unit's code
+    calls = {i: [j for j in targets if j not in stubs] for i, targets in program.calls.items()}
+    callers: dict[int, set[int]] = collections.defaultdict(set)
+    for i, targets in calls.items():
+        for j in targets:
+            callers[j].add(i)
+    classes = _function_classes(program)
+    members: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    for i, cls in classes.items():
+        if unit_of[i] is not None:
+            members[unit_of[i]][cls] += 1
+    text = program.platform.text
+    addresses = [f.address for f in functions]
+
+    def reached(i: int) -> set[str | None]:        # the units holding the data a function's code reaches
+        out = set()
+        for _, address, _ in program.refs.get(i, ()):
+            o = program.object_at(address)
+            if o is not None and o.address not in shared:
+                out.add(units.at(o.address))
+        return out
+    out = []
+    for unit, ((lo, hi, _), table) in sorted(heads.items()):
+        mine = [i for i in installers.get(table, ()) if lo <= functions[i].address < hi]
+        first = bisect.bisect_left(addresses, lo)
+        if not mine or mine[0] == first or first == 0:
+            continue
+        head = range(first, mine[0])
+        before = unit_of[first - 1]
+        if before is None or before == unit:
+            continue
+        inside = set(head)
+        own = members[unit].copy()
+        for i in head:
+            if i in classes:
+                own[classes[i]] -= 1
+        tied = True
+        for i in head:
+            near = {j for j in callers[i] | set(calls.get(i, ())) if j not in inside}
+            data = reached(i)
+            if unit in {unit_of[j] for j in near} or unit in data or own[classes.get(i)] > 0:
+                tied = False                       # this unit's code or data: no move
+                break
+            outside = [j for j in callers[i] if j not in inside]
+            only = [j for j in calls.get(i, ()) if j not in inside and unit_of[j] == before
+                    and all(unit_of[k] == before or k in inside for k in callers[j])]
+            if not (outside and all(unit_of[j] == before for j in outside) or before in data or only
+                    or members[before][classes.get(i)] > 0):
+                tied = False                       # nothing ties it to the previous unit either
+                break
+        if tied:
+            out.append({"unit": before, "from": unit, "section": ".text", "start": text(lo),
+                        "end": text(functions[mine[0]].address), "objects": len(head)})
+    return out
+
+
 def _formed_directly(program: Program, o: DataObject, fs) -> bool:
     """Whether every function in fs forms o's address itself (adrp), none loads it from a `.got` slot (a global)."""
     from .aarch64 import track_addresses
@@ -3249,6 +3356,12 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
         splits = _moved(splits, block_moves, int(text(0), 16))
         units = Units([(start, end, unit, section) for unit, section, start, end in splits])
         unit_of = [units.at(f.address) for f in program.functions]
+    head_moves = _table_head_moves(program, units, unit_of)   # and these
+    if head_moves:
+        splits = _moved(splits, head_moves, int(text(0), 16))
+        units = Units([(start, end, unit, section) for unit, section, start, end in splits])
+        unit_of = [units.at(f.address) for f in program.functions]
+    block_moves += head_moves
     linker: collections.Counter = collections.Counter(unit_of[i] for i in linker_code(program))   # no unit's code
     linker.pop(None, None)
     folds: dict[tuple[str, str], list[str]] = collections.defaultdict(list)
@@ -3338,6 +3451,7 @@ def check(program: Program, splits: list[tuple[str, str, int, int]], limit: int 
                       "constructors are all in one unit. Linker code (a module's PLT stubs) is no unit's. "
                       "A move is a run of a file's statics at the edge of one unit's data that only another unit's "
                       "code reaches, the folds applied, or a file's code and data after another file's merged statics in one unit "
-                      "that the next unit's code reaches too: the boundary goes there. "
+                      "that the next unit's code reaches too, or the code before the constructor of the class table a unit's data "
+                      "starts with that only the previous unit's code ties to: the boundary goes there. "
                       "A claim that crosses another unit's range is a fold or a "
                       "data-only unit instead; the link order decides."}
