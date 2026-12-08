@@ -1,5 +1,6 @@
 import support  # noqa: F401  (isolates config, cache and state)
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,7 +43,7 @@ class HeaderPatchesTest(unittest.TestCase):
             found, notes = {}, []
             with mock.patch.object(build, "patched_headers", wraps=build.patched_headers) as patched:
                 for unit in ("a.cpp", "b.cpp"):
-                    step = build._compile(root, config(root, ["end-first"]), unit, build.Layout("build/t"), found,
+                    step = build._compile(root, config(root, ["rules/end_first.json"]), unit, build.Layout("build/t"), found,
                                           notes)
             patched.assert_called_once()  # once per build, not per unit
             self.assertEqual(notes, [])
@@ -67,11 +68,11 @@ class HeaderPatchesTest(unittest.TestCase):
             root = tree(temp)
             found, notes = {}, []
             for unit in ("a.cpp", "b.cpp"):
-                step = build._compile(root, config(root, ["end-first"]), unit, build.Layout("build/t"), found, notes)
+                step = build._compile(root, config(root, ["rules/end_first.json"]), unit, build.Layout("build/t"), found, notes)
             self.assertEqual(len(notes), 1)
-            self.assertIn("zkit has no patch for lib/include/vector", notes[0])
+            self.assertIn("rules/end_first.json has no patch for lib/include/vector", notes[0])
             self.assertIn(sha(HEADER), notes[0])
-            self.assertIn("build.header_patches (end-first)", notes[0])
+            self.assertIn("build.header_patches (rules/end_first.json)", notes[0])
             self.assertEqual([flag for flag in step["flags"] if flag.startswith("-I")],
                              ["-Ilib/include", "-Iinclude", "-Isrc"])
 
@@ -79,7 +80,7 @@ class HeaderPatchesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, \
                 mock.patch.object(build, "header_patches", return_value=rule(file="list")):
             root = tree(temp)
-            folder, notes = build.patched_headers(root, ["lib/include", "include"], ["end-first"])
+            folder, notes = build.patched_headers(root, ["lib/include", "include"], ["rules/end_first.json"])
             self.assertIsNone(folder)
             self.assertIn("header list is in none of the includes", notes[0])
 
@@ -87,7 +88,7 @@ class HeaderPatchesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(build, "header_patches", return_value=rule()):
             root = tree(temp)
             (root / "include" / "vector").write_text("ours\n")
-            folder, notes = build.patched_headers(root, ["lib/include", "include"], ["end-first"])
+            folder, notes = build.patched_headers(root, ["lib/include", "include"], ["rules/end_first.json"])
             self.assertEqual((folder / "vector").read_text(), EDITED)
             self.assertEqual(notes, [])
 
@@ -97,7 +98,7 @@ class HeaderPatchesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, \
                 mock.patch.object(build, "header_patches", side_effect=[rule(), second]):
             root = tree(temp)
-            folder, notes = build.patched_headers(root, ["lib/include"], ["one", "two"])
+            folder, notes = build.patched_headers(root, ["lib/include"], ["rules/one.json", "rules/two.json"])
             self.assertEqual(folder.name, "one+two")
             self.assertEqual((folder / "vector").read_text(), EDITED + "// two\n")
 
@@ -113,29 +114,29 @@ class HeaderPatchesTest(unittest.TestCase):
                     mock.patch.object(build, "header_patches", return_value=table):
                 root = tree(temp)
                 with self.assertRaisesRegex(ValueError, f"build.header_patches: .*{message}"):
-                    build.patched_headers(root, ["lib/include"], ["end-first"])
+                    build.patched_headers(root, ["lib/include"], ["rules/end_first.json"])
 
     def test_a_changed_copy_is_written_again(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(build, "header_patches", return_value=rule()):
             root = tree(temp)
-            folder, _ = build.patched_headers(root, ["lib/include"], ["end-first"])
+            folder, _ = build.patched_headers(root, ["lib/include"], ["rules/end_first.json"])
             (folder / "vector").write_text("changed\n")
-            build.patched_headers(root, ["lib/include"], ["end-first"])
+            build.patched_headers(root, ["lib/include"], ["rules/end_first.json"])
             self.assertEqual((folder / "vector").read_text(), EDITED)
 
-    def test_zkits_rules_are_well_formed(self):
-        with self.assertRaisesRegex(ValueError, "no rule 'nothing' .*vector-destruct-end-first"):
-            build.header_patches("nothing")
-        for path in sorted(build.HEADER_PATCHES.glob("*.json")):
-            table = build.header_patches(path.stem.replace("_", "-"))
-            with self.subTest(path.name):
-                self.assertTrue(table["about"] and table["file"] and table["patches"])
-                for patch in table["patches"]:
-                    self.assertRegex(patch["sha256"], "^[0-9a-f]{64}$")
-                    self.assertRegex(patch["patched_sha256"], "^[0-9a-f]{64}$")
-                    self.assertTrue(patch["release"])
-                    for edit in patch["edits"]:
-                        self.assertNotEqual(edit["old"], edit["new"])
+    def test_a_rule_is_a_file_in_the_project(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = tree(temp)
+            for name in ("nothing", "rules/missing.json"):
+                with self.subTest(name=name), self.assertRaisesRegex(
+                        ValueError, f"build.header_patches: no .json file '{name}' in the project"):
+                    build.header_patches(root, name)
+            (root / "rules").mkdir()
+            (root / "rules" / "end_first.json").write_text(json.dumps(rule()), encoding="utf-8")
+            self.assertEqual(build.header_patches(root, "rules/end_first.json"), rule())
+            folder, notes = build.patched_headers(root, ["lib/include"], ["rules/end_first.json"])
+            self.assertEqual((folder / "vector").read_text(), EDITED)
+            self.assertEqual(folder, root / "build/tools/header-patches/end_first")
 
     def test_the_rule_is_a_unit_setting(self):
         self.assertIn("header_patches", build.UNIT_KEYS)

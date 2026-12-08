@@ -64,9 +64,6 @@ IMPORTS = "imports.txt"   # beside the target objects of a `relax` target: the m
 UNIT_KEYS = {"compiler", "cflags", "extra_cflags", "includes", "compiler_version", "source_root", "clang_plugins",
              "clang_patches", "header_patches", "compiler_download", "optimizer", "optimizer_version",
              "optimizer_patches"}
-PLUGINS = Path(__file__).parent / "clang_plugins"   # zkit's clang pass plugins (build.clang_plugins)
-PATCHES = Path(__file__).parent / "clang_patches"   # zkit's byte patches to official clang releases (build.clang_patches)
-HEADER_PATCHES = Path(__file__).parent / "header_patches"   # zkit's edits to official library headers (build.header_patches)
 
 
 def words(value: str | list[str] | None) -> list[str]:
@@ -265,61 +262,69 @@ def compiler(root: Path, config: dict[str, Any]) -> tuple[Path | None, str]:
     return _tool(root, config["compiler"]), config["compiler"]
 
 
-def plugin_source(name: str) -> Path:
-    """build.clang_plugins: the source of zkit's clang plugin `name` (clang_plugins/<name>.cpp, `-` read as `_`)."""
-    source = PLUGINS / f"{name.replace('-', '_')}.cpp"
-    if not source.is_file():
-        known = sorted(path.stem.replace("_", "-") for path in PLUGINS.glob("*.cpp"))
-        raise ValueError(f"build.clang_plugins: no plugin {name!r} (zkit has: {', '.join(known)})")
-    return source
+def rule_file(root: Path, setting: str, name: str, suffix: str) -> Path:
+    """The project's file for one entry of a compiler-rule setting (build.clang_plugins, build.clang_patches,
+    build.optimizer_patches, build.header_patches): `name` is its path from the project root, a `suffix` file.
+    zkit ships none of these rules: each models one way a game's original toolchain differed from an official
+    release, on that game's evidence, so it lives with the project that proved it."""
+    path = root / name
+    if Path(name).suffix != suffix or not path.is_file():
+        raise ValueError(f"{setting}: no {suffix} file {name!r} in the project (each entry is a rule file's path "
+                         "from the project root)")
+    return path
 
 
-def plugin_patches(name: str) -> list[dict[str, Any]]:
+def rule_tag(names: list[str]) -> str:
+    """The rules' file names without their folders and suffixes, joined by `+`: the name of a patched copy or an
+    edited header folder."""
+    return "+".join(Path(name).name.split(".")[0] for name in names)
+
+
+def plugin_source(root: Path, name: str) -> Path:
+    """build.clang_plugins: the project's clang plugin `name`, the path of its C++ source."""
+    return rule_file(root, "build.clang_plugins", name, ".cpp")
+
+
+def plugin_patches(root: Path, name: str) -> list[dict[str, Any]]:
     """build.clang_plugins: plugin `name`'s rule as byte patches to official clang binaries that can load no plugin
-    (clang_plugins/<name>.patches.json): each names the SHA-256 of the binary it fits, its edits (file offset, old
-    and new bytes) and the SHA-256 of the result."""
-    table = plugin_source(name).with_suffix(".patches.json")
+    (`<plugin>.patches.json` beside its source): each names the SHA-256 of the binary it fits, its edits (file
+    offset, old and new bytes) and the SHA-256 of the result."""
+    table = plugin_source(root, name).with_suffix(".patches.json")
     return json.loads(table.read_text(encoding="utf-8"))["patches"] if table.is_file() else []
 
 
-def clang_patches(name: str) -> list[dict[str, Any]]:
-    """build.clang_patches: zkit's rule `name` (clang_patches/<name>.json, `-` read as `_`), a change to a part of
-    clang no plugin reaches, such as one code generation pass, as byte patches to official clang binaries, in
-    `plugin_patches`' form. A patch may give `edits_as` (the `sha256` of another patch in the rule) for `edits`:
+def clang_patches(root: Path, name: str, setting: str = "build.clang_patches") -> list[dict[str, Any]]:
+    """build.clang_patches (or build.optimizer_patches): the project's rule `name`, the path of a JSON file, for a
+    part of clang no plugin reaches, such as one code generation pass, as byte patches to official clang binaries,
+    in `plugin_patches`' form. A patch may give `edits_as` (the `sha256` of another patch in the rule) for `edits`:
     the same edits, for a binary another rule changed elsewhere first, without writing them out again."""
-    table = PATCHES / f"{name.replace('-', '_')}.json"
-    if not table.is_file():
-        known = sorted(path.stem.replace("_", "-") for path in PATCHES.glob("*.json"))
-        raise ValueError(f"build.clang_patches: no rule {name!r} (zkit has: {', '.join(known) or 'none'})")
+    table = rule_file(root, setting, name, ".json")
     patches = json.loads(table.read_text(encoding="utf-8"))["patches"]
     edits = {patch["sha256"]: patch["edits"] for patch in patches if "edits" in patch}
     return [patch if "edits" in patch else {**patch, "edits": edits[patch["edits_as"]]} for patch in patches]
 
 
-def header_patches(name: str) -> dict[str, Any]:
-    """build.header_patches: zkit's rule `name` (header_patches/<name>.json, `-` read as `_`), a change to one header
-    of an official library release that the original's toolchain shipped written otherwise: the header's path as
-    the compiler finds it (`file`, such as `vector`) and text edits to exactly the releases' copies (`patches`,
-    each picked by the copy's SHA-256: `edits` of `old` text, found once, to `new`, and the result's SHA-256)."""
-    table = HEADER_PATCHES / f"{name.replace('-', '_')}.json"
-    if not table.is_file():
-        known = sorted(path.stem.replace("_", "-") for path in HEADER_PATCHES.glob("*.json"))
-        raise ValueError(f"build.header_patches: no rule {name!r} (zkit has: {', '.join(known) or 'none'})")
+def header_patches(root: Path, name: str) -> dict[str, Any]:
+    """build.header_patches: the project's rule `name`, the path of a JSON file, for one header of an official
+    library release that the original's toolchain shipped written otherwise: the header's path as the compiler
+    finds it (`file`, such as `vector`) and text edits to exactly the releases' copies (`patches`, each picked by
+    the copy's SHA-256: `edits` of `old` text, found once, to `new`, and the result's SHA-256)."""
+    table = rule_file(root, "build.header_patches", name, ".json")
     return json.loads(table.read_text(encoding="utf-8"))
 
 
 def patched_headers(root: Path, includes: list[str], rules: list[str]) -> tuple[Path | None, list[str]]:
     """(folder, notes) for build.header_patches: each rule's header, found in the target's `includes` as the
-    compiler would (the first folder that has it), with zkit's edits for exactly that copy (its SHA-256 picks the
+    compiler would (the first folder that has it), with the rule's edits for exactly that copy (its SHA-256 picks the
     patch, each edit's text must be there once, and the result must have the patch's SHA-256), written under
     build/tools/header-patches/<rules>. The folder is searched before the includes, so the compiler reads the
     edited copy and every other header as before; a header that continues the search (`#include_next`) cannot be
-    one. Rules on one header apply in turn. A header zkit has no patch for, or none found, keeps the release's
+    one. Rules on one header apply in turn. A header its rule has no patch for, or none found, keeps the release's
     copy and gets a note; None when no header was edited. The copies are written again when they differ."""
     texts: dict[str, tuple[Path, str]] = {}
     notes: list[str] = []
     for name in rules:
-        rule = header_patches(name)
+        rule = header_patches(root, name)
         relative = rule["file"]
         if relative not in texts:
             found = next((root / folder / relative for folder in includes if (root / folder / relative).is_file()),
@@ -333,7 +338,7 @@ def patched_headers(root: Path, includes: list[str], rules: list[str]) -> tuple[
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         patch = next((patch for patch in rule["patches"] if patch["sha256"] == digest), None)
         if patch is None:
-            notes.append(f"zkit has no patch for {_relative(source, root)} (SHA-256 {digest}) for "
+            notes.append(f"{name} has no patch for {_relative(source, root)} (SHA-256 {digest}) for "
                          f"build.header_patches ({name}): units build with the release's header and may not match")
             continue
         for edit in patch["edits"]:
@@ -353,7 +358,7 @@ def patched_headers(root: Path, includes: list[str], rules: list[str]) -> tuple[
               if text != source.read_bytes().decode("utf-8")}
     if not edited:
         return None, notes
-    folder = root / "build" / "tools" / "header-patches" / "+".join(name.replace("-", "_") for name in rules)
+    folder = root / "build" / "tools" / "header-patches" / rule_tag(rules)
     for relative, text in edited.items():
         out = folder / relative
         if out.is_file() and out.read_bytes() == text.encode("utf-8"):
@@ -365,21 +370,21 @@ def patched_headers(root: Path, includes: list[str], rules: list[str]) -> tuple[
     return folder, notes
 
 
-def patched_clang(clang: Path, names: list[str], rules: list[str] = (),
+def patched_clang(root: Path, clang: Path, names: list[str], rules: list[str] = (),
                   setting: str = "build.clang_patches") -> Path | None:
-    """A copy of the official `clang` with byte patches applied in turn: first each of the plugins `names` as its
-    rule (build.clang_plugins where clang can load no plugin, a Windows clang.exe), then each of zkit's `rules`
-    (build.clang_patches, or the `setting` that names them, such as build.optimizer_patches, on every system). Each
-    takes zkit's patch for exactly the binary it has then (its SHA-256
+    """A copy of the official `clang` with byte patches applied in turn: first each of the project's plugins
+    `names` as its rule (build.clang_plugins where clang can load no plugin, a Windows clang.exe), then each of the
+    project's `rules` (build.clang_patches, or the `setting` that names them, such as build.optimizer_patches, on
+    every system). Each takes the rule's patch for exactly the binary it has then (its SHA-256
     picks the patch, each edit's old bytes are checked, an ad hoc code signature's page hashes are made again
     (refresh_code_signature), and the result must have the patch's SHA-256); None when
-    zkit has no patch for it. The copy lies beside `clang`, so it finds the same resource folder, named
+    a rule has no patch for it. The copy lies beside `clang`, so it finds the same resource folder, named
     `<name>-<plugins and rules>` (clang's driver reads its mode from its name without the last `-` part, so a
     clang++ copy is still clang++); it is made once and made again when its bytes are not the expected ones."""
     for name in names:
-        plugin_source(name)
-    tables = [("build.clang_plugins", name, plugin_patches(name)) for name in names] + \
-             [(setting, name, clang_patches(name)) for name in rules]
+        plugin_source(root, name)
+    tables = [("build.clang_plugins", name, plugin_patches(root, name)) for name in names] + \
+             [(setting, name, clang_patches(root, name, setting)) for name in rules]
     patched = bytearray(clang.read_bytes())
     digest = hashlib.sha256(patched).hexdigest()
     for setting, name, patches in tables:
@@ -396,7 +401,7 @@ def patched_clang(clang: Path, names: list[str], rules: list[str] = (),
         if digest != patch["patched_sha256"]:
             raise ValueError(f"{setting}: {name}'s patch for {clang} gave SHA-256 {digest}, not "
                              f"{patch['patched_sha256']}")
-    tag = "+".join(name.replace("-", "_") for _, name, _ in tables)
+    tag = rule_tag([name for _, name, _ in tables])
     out = clang.with_name(f"{clang.stem}-{tag}{clang.suffix}")
     if out.is_file() and hashlib.sha256(out.read_bytes()).hexdigest() == digest:
         return out
@@ -408,12 +413,12 @@ def patched_clang(clang: Path, names: list[str], rules: list[str] = (),
 
 
 def clang_plugin(root: Path, clang: Path, name: str) -> Path:
-    """build.clang_plugins: zkit's clang plugin `name` (clang_plugins/<name>.cpp) as a shared object built with the
+    """build.clang_plugins: the project's clang plugin `name` (the path of its C++ source) as a shared object built with the
     host C++ compiler ($CXX, else c++) against this clang's own LLVM headers (`<clang>/../../include`, as its
     release archive has them), once per source and LLVM version, into build/tools/clang-plugins. On macOS its LLVM
     symbols are left for clang itself to provide when it loads the plugin (Linux allows that by default), and it is
     built for clang's own architecture (an x86-64 clang, run by Rosetta 2 on an Arm Mac, loads only an x86-64 one)."""
-    source = plugin_source(name)
+    source = plugin_source(root, name)
     include = clang.parent.parent / "include"
     version = include / "llvm" / "Config" / "llvm-config.h"
     if not version.is_file():
@@ -940,20 +945,20 @@ def _compile(root: Path, config: dict[str, Any], unit: str, paths: Layout, found
     rules = words(config.get("clang_patches")) if exe else []
     if rules or (wanted and sys.platform == "win32"):
         # A Windows clang.exe exports none of LLVM's symbols, so it can load no plugin: there the plugins' rules
-        # are zkit's byte patches, as zkit's clang_patches rules are on every system. Compile with a copy of clang
-        # that has them, or, for a clang zkit has no patch for, without them (said once).
+        # are the project's byte patches, as its clang_patches rules are on every system. Compile with a copy of
+        # clang that has them, or, for a clang the rules have no patch for, without them (said once).
         patched = wanted if sys.platform == "win32" else []
         key = f"patched_clang {exe} {' '.join(patched)} / {' '.join(rules)}"
         if key not in found:
-            found[key] = patched_clang(exe, patched, rules)
+            found[key] = patched_clang(root, exe, patched, rules)
             if found[key] is None:
                 digest = hashlib.sha256(exe.read_bytes()).hexdigest()
                 if patched:
-                    notes.append(f"clang on Windows cannot load plugins, and zkit has no patch for this {exe.name} "
+                    notes.append(f"clang on Windows cannot load plugins, and the plugins have no patch for this {exe.name} "
                                  f"(SHA-256 {digest}): units built with build.clang_plugins ({', '.join(patched)}) "
                                  "may not match here (build on Linux or in WSL to match them)")
                 if rules:
-                    notes.append(f"zkit has no patch for this {exe.name} (SHA-256 {digest}) for build.clang_patches "
+                    notes.append(f"the rules have no patch for this {exe.name} (SHA-256 {digest}) for build.clang_patches "
                                  f"({', '.join(rules)}): units built with them compile with the official binary and "
                                  "may not match here")
         if found[key] is not None:
@@ -998,10 +1003,10 @@ def _compile(root: Path, config: dict[str, Any], unit: str, paths: Layout, found
 
 def _optimizer(root: Path, config: dict[str, Any], found: dict[str, Path | None], notes: list[str]) -> Path | None:
     """build.optimizer: the optimizer's executable (None when not found, said once), checked once against
-    build.optimizer_version as the compiler is against build.compiler_version. build.optimizer_patches names zkit's
-    clang_patches rules for a part of the optimizer (such as one optimization pass) the original's differed in: the
-    executable is then a patched copy beside the official one, as for the compiler's build.clang_patches, or the
-    official one for a binary zkit has no patch for (said once)."""
+    build.optimizer_version as the compiler is against build.compiler_version. build.optimizer_patches names the
+    project's rule files, in build.clang_patches' form, for a part of the optimizer (such as one optimization pass)
+    the original's differed in: the executable is then a patched copy beside the official one, as for the
+    compiler's build.clang_patches, or the official one for a binary the rules have no patch for (said once)."""
     rules = words(config.get("optimizer_patches"))
     key = f"optimizer {config['optimizer']} / {' '.join(rules)}"
     if key not in found:
@@ -1016,10 +1021,10 @@ def _optimizer(root: Path, config: dict[str, Any], found: dict[str, Path | None]
             if not any(version in says for version in accepted):
                 raise ValueError(f"{exe} is not {' or '.join(map(repr, accepted))}: it says {says!r}")
         if exe is not None and rules:
-            patched = patched_clang(exe, [], rules, "build.optimizer_patches")
+            patched = patched_clang(root, exe, [], rules, "build.optimizer_patches")
             if patched is None:
                 digest = hashlib.sha256(exe.read_bytes()).hexdigest()
-                notes.append(f"zkit has no patch for this {exe.name} (SHA-256 {digest}) for build.optimizer_patches "
+                notes.append(f"the rules have no patch for this {exe.name} (SHA-256 {digest}) for build.optimizer_patches "
                              f"({', '.join(rules)}): units built with them optimize with the official binary and may "
                              "not match here")
             exe = patched or exe
