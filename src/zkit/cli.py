@@ -1064,7 +1064,8 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
             fetched = build.ensure_downloads(project, build.build_targets(project, here, args.target),
                                              not args.download_build_tools) \
                 if args.download or args.download_build_tools else []
-            data = {**build.configure(project, here, args.target), "downloaded": fetched}
+            data = {**build.configure(project, here, args.target, download="all" if args.download else
+                                      "build-tools" if args.download_build_tools else None), "downloaded": fetched}
         else:
             data = build.build(project, here, args.target, args.targets, args.jobs, args.keep_going,
                                args.download or args.download_build_tools, quiet=args.json,
@@ -1200,6 +1201,11 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
         index = progress.write_page(project, targets, out, args.title)
         treemap = index.with_name("treemap.html")
         result, said = {"index": str(index), "treemap": str(treemap)}, f"wrote {index} and {treemap}"
+        for name in targets:  # the totals, as `zkit build` ends with them: ninja's page step shows them after a build
+            m = progress.summary(progress.load(progress.report_path(project, name)))["overall"]
+            said += (f"\n{name}: code {m['matched_code_percent']:.2f}% matched ({m['complete_code_percent']:.2f}% "
+                     f"linked), data {m['matched_data_percent']:.2f}%, functions {m['matched_functions']:,} of "
+                     f"{m['total_functions']:,}")
         if args.badges is not None:
             folder = args.badges.expanduser().resolve()
             written = progress.write_badges(project, targets[0], folder)

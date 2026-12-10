@@ -812,4 +812,6 @@ def link(project: Project, target: str, out: Path, compiled: str = "functions", 
         if report.is_file():
             result["report_updated"] = apply_link(report, [name.rsplit(".", 1)[0] for name in elves],
                                                   objects=report_objects(project, target))
+            if result["report_updated"]:   # the report is an input of the link: a newer DOL, or ninja links again
+                os.utime(dol_path)
     return result

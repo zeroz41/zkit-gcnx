@@ -655,10 +655,15 @@ def zkit_command(project: Project) -> list[str]:
     return [sys.executable, "-m", "zkit.cli", "--project", str(project.path)]
 
 
+DOWNLOAD_FLAGS = {"all": "--download", "build-tools": "--download-build-tools"}
+
+
 def configure(project: Project, repository: str | None = None, only: str | None = None,
-              zkit: list[str] | None = None) -> dict[str, Any]:
+              zkit: list[str] | None = None, download: str | None = None) -> dict[str, Any]:
     """Write build/build.ninja, objdiff's project file and build/compile_commands.json for the targets with
-    `build` settings; report what each target builds and what it lacks."""
+    `build` settings; report what each target builds and what it lacks. When ninja rewrites the file (its inputs
+    changed), it configures the same way: `only` the same target, and with `download` ("all" or "build-tools"),
+    fetching first what a changed project file now pins."""
     names = build_targets(project, repository, only)
     repositories = {project.target(name)["repository"] for name in names}
     if len(repositories) > 1:
@@ -673,7 +678,9 @@ def configure(project: Project, repository: str | None = None, only: str | None 
     ninja.variable("ninja_required_version", "1.10")
     ninja.variable("builddir", "build")  # ninja's own log and lock, out of the repository's top folder
     ninja.lines.append("")
-    ninja.rule("configure", _command(zkit) + " configure", generator="1", description="CONFIGURE $out")
+    again = [*zkit, *(["--target", only] if only else []), "configure",
+             *([DOWNLOAD_FLAGS[download]] if download else [])]
+    ninja.rule("configure", _command(again), generator="1", description="CONFIGURE $out")
     ninja.rule("sha1", _command(python) + " sha1 $in $sha1 $out", description="SHA-1 $in")
     # generator: rerun only when the splits, symbols, original or zkit change, never for a changed command line
     ninja.rule("delink", _command(zkit) + " --target $target delink --splits $splits --out $outdir",
@@ -1141,14 +1148,16 @@ def _link(ninja: Ninja, project: Project, name: str, target: dict[str, Any], con
     """The link and its check. GameCube: `zkit link` relinks the executable from delinked and compiled objects
     with the project's mwld, then the DOL's SHA-1 is compared with the pinned one ([DOL, check stamp]). Switch:
     `zkit link` places the compiled objects into the original module, proves it identical (segment SHA-256s) and
-    marks the units it proves linked in the report ([NSO, its link.json]). [] when there is nothing to link."""
+    marks the units it proves linked in the report ([NSO, its link.json]). [] when there is nothing to link.
+    The report is an input of the link it marks, which then leaves its outputs newer: restat has ninja log their
+    times (from 1.12 it logs a command's start), so the next run does not link again."""
     if config["platform"] == "switch":
         if not paths.report or not any(i == paths.report for i in inputs):
             notes.append("no link: it reads the report, and there is none")
             return []
         module = target.get("module") or name
         ninja.rule("zkit_nxlink", _command(zkit) + " --target $target link --out $outdir",
-                   description="ZKIT LINK $target")
+                   description="ZKIT LINK $target", restat="1")
         nso, record = f"{paths.link}/{module}.nso", f"{paths.link}/link.json"
         splits = _relative(project.file(target["repository"], target["splits"]), root)
         ninja.build([nso], "zkit_nxlink", implicit=[splits, *inputs], implicit_outputs=[record],
@@ -1172,7 +1181,7 @@ def _link(ninja: Ninja, project: Project, name: str, target: dict[str, Any], con
                rspfile="$out.rsp", rspfile_content="$in_newline", description="LINK $out")
     ninja.build([f"{paths.link}/{module}.elf"], "link", variables={"ldflags": _command(words(config.get("ldflags")))})
     ninja.rule("zkit_link", _command(zkit) + f" --target $target link --out $outdir --build {_command([NINJA])}",
-               description="ZKIT LINK $target")
+               description="ZKIT LINK $target", restat="1")
     dol = f"{paths.link}/{module}.dol"
     splits = _relative(project.file(target["repository"], target["splits"]), root)
     ninja.build([dol], "zkit_link", implicit=[splits, *inputs], variables={"target": name,
@@ -1239,7 +1248,8 @@ def build(project: Project, repository: str | None = None, only: str | None = No
     """Configure, then run ninja; what was built and where each target's report and link stand."""
     names = build_targets(project, repository, only)
     fetched = ensure_downloads(project, names, analysis) if download else []
-    configured = configure(project, repository, only)
+    configured = configure(project, repository, only,
+                           download=("all" if analysis else "build-tools") if download else None)
     code = run_ninja(Path(configured["root"]), list(targets), jobs, keep_going, quiet)
     root = Path(configured["root"])
     for name, row in configured["targets"].items():
