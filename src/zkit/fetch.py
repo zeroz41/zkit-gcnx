@@ -11,7 +11,9 @@ is used as it is and never fetched.
 Every download is pinned: a release asset is refused unless its SHA-256 is the one recorded here (the digest GitHub
 publishes for the asset) or in the project file, and a source checkout is refused unless git resolves it to the
 pinned commit. `build/tools/versions.json` records what was fetched, so a newer zkit that pins a newer version
-fetches it again.
+fetches it again. Each archive fetched is also kept in zkit's cache folder by its SHA-256 (`download_cache`), so a
+fresh checkout or an emptied build/ folder (every CI run) unpacks it again without fetching it; the copy is checked
+against its SHA-256 on every use, like a download.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ TOOLS_DIR = "build/tools"
 BINUTILS_DIR = "build/binutils"
 LLVM_DIR = "build/llvm"
 VERSIONS = f"{TOOLS_DIR}/versions.json"
+CACHE_DAYS = 90  # a cached archive that no fetch has used for this long is removed
 
 
 @dataclass(frozen=True)
@@ -142,25 +145,118 @@ def current(root: Path, name: str) -> bool:
     return managed(root, name) is not None and _versions(root).get(name) == TOOLS[name].version
 
 
+def download_cache() -> Path:
+    """Where fetched archives are kept, each named by its SHA-256: the downloads folder of zkit's cache folder."""
+    from .paths import cache_home
+    return cache_home() / "downloads"
+
+
 def download(url: str, sha256: str, directory: Path) -> Path:
-    """Fetch url into a temporary file in directory; refuse it (and remove it) unless its SHA-256 is sha256."""
+    """Fetch url into a temporary file in directory; refuse it (and remove it) unless its SHA-256 is sha256. The
+    download cache's copy is taken instead when it still has that SHA-256 (anything that can write the cache could
+    have changed it), and a fresh download is kept there."""
     directory.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256()
+    cached = _cached(sha256, directory)
+    if cached is not None:
+        return cached
     with tempfile.NamedTemporaryFile(dir=directory, suffix=".part", delete=False) as stream:
         temporary = Path(stream.name)
         try:
             request = urllib.request.Request(url, headers={"User-Agent": "zkit"})
             with urllib.request.urlopen(request, timeout=120) as response:
-                for block in iter(lambda: response.read(1 << 20), b""):
-                    digest.update(block)
-                    stream.write(block)
+                digest = _copy(response, stream)
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
-    if digest.hexdigest() != sha256:
+    if digest != sha256:
         temporary.unlink(missing_ok=True)
-        raise ValueError(f"{url} has SHA-256 {digest.hexdigest()}, not {sha256}: refusing it")
+        raise ValueError(f"{url} has SHA-256 {digest}, not {sha256}: refusing it")
+    _keep(temporary, sha256)
     return temporary
+
+
+def _copy(source, destination) -> str:
+    """Copy one open file into another in blocks; the SHA-256 of what was copied."""
+    digest = hashlib.sha256()
+    for block in iter(lambda: source.read(1 << 20), b""):
+        digest.update(block)
+        destination.write(block)
+    return digest.hexdigest()
+
+
+def _cache_entry(sha256: str) -> Path | None:
+    """The cache file for an archive with this SHA-256; None unless it is one (64 hex digits), so a project file's
+    value never names a path outside the cache."""
+    if len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
+        return None
+    return download_cache() / sha256
+
+
+def _cached(sha256: str, directory: Path) -> Path | None:
+    """The cached archive with this SHA-256, copied into a temporary file in directory; None when there is none, or
+    when the copy no longer has that SHA-256 (the cache file is then removed and the archive fetched again)."""
+    entry = _cache_entry(sha256)
+    if entry is None or not entry.is_file():
+        return None
+    temporary = None
+    try:
+        with entry.open("rb") as source, \
+                tempfile.NamedTemporaryFile(dir=directory, suffix=".part", delete=False) as stream:
+            temporary = Path(stream.name)
+            digest = _copy(source, stream)
+    except BaseException as error:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        if isinstance(error, OSError):
+            return None
+        raise
+    if digest != sha256:
+        for path in (temporary, entry):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    try:
+        os.utime(entry)  # used now: kept another CACHE_DAYS
+    except OSError:
+        pass
+    return temporary
+
+
+def _keep(path: Path, sha256: str) -> None:
+    """Copy a checked download into the cache, then remove the archives no fetch has used for CACHE_DAYS. Never an
+    error: a cache that cannot be written only means fetching again next time."""
+    entry = _cache_entry(sha256)
+    if entry is None:
+        return
+    part = None
+    try:
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("rb") as source, tempfile.NamedTemporaryFile(dir=entry.parent, prefix=".", suffix=".part",
+                                                                     delete=False) as stream:
+            part = Path(stream.name)
+            shutil.copyfileobj(source, stream, 1 << 20)
+        os.replace(part, entry)  # whole or not at all, even with another fetch of it running
+    except OSError:
+        if part is not None:
+            part.unlink(missing_ok=True)
+        return
+    _prune(entry.parent)
+
+
+def _prune(folder: Path) -> None:
+    """Remove the cached archives unused for CACHE_DAYS, and copies a stopped fetch left half written."""
+    import time
+    now = time.time()
+    for path in folder.iterdir():
+        try:
+            age = now - path.stat().st_mtime
+            if (path.name.startswith(".") and path.name.endswith(".part") and age > 86400) or \
+                    (_cache_entry(path.name) is not None and age > CACHE_DAYS * 86400):
+                path.unlink()
+        except OSError:
+            continue
 
 
 def unpack(archive_path: Path, folder: Path, source: str, members: tuple[str, ...] = (), strip: int = 0) -> int:

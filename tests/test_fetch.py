@@ -2,10 +2,12 @@ import support  # noqa: F401  (isolates config, cache and state)
 import dataclasses
 import hashlib
 import io
+import os
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -224,6 +226,68 @@ class FetchTests(unittest.TestCase):
                 self.assertEqual([r["tool"] for r in fetched], ["compiler"])
                 self.assertTrue((root / "repo/build/compilers/clang-4.0.1/bin/clang++").is_file())
                 self.assertEqual(fetch.ensure(project, ["t"]), [])  # both present: nothing to fetch
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        patch = mock.patch.object(fetch, "download_cache", return_value=self.root / "cache")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _archive(self) -> dict:
+        sha = _tarball(self.root / "clang-4.0.1.tar.xz", {"clang+llvm-4.0.1/bin/clang++": b"cc"})
+        return {"platform": "switch", "compiler": "build/compilers/clang-4.0.1/bin/clang++",
+                "compiler_download": {"url": (self.root / "clang-4.0.1.tar.xz").as_uri(), "sha256": sha}}
+
+    def test_a_fetched_archive_is_unpacked_again_from_the_cache(self):
+        config = self._archive()
+        fetch.compiler_archive(self.root / "one", config)
+        (self.root / "clang-4.0.1.tar.xz").unlink()  # nothing left to fetch: only the cache has it
+        result = fetch.compiler_archive(self.root / "two", config)
+        self.assertEqual(result["files"], 1)
+        self.assertEqual((self.root / "two/build/compilers/clang-4.0.1/bin/clang++").read_bytes(), b"cc")
+        self.assertEqual([p.name for p in (self.root / "two/build/compilers").iterdir()], ["clang-4.0.1"])
+
+    def test_a_changed_cache_copy_is_never_used(self):
+        config = self._archive()
+        sha = config["compiler_download"]["sha256"]
+        fetch.compiler_archive(self.root / "one", config)
+        entry = self.root / "cache" / sha
+        good = entry.read_bytes()
+        entry.write_bytes(b"changed")
+        fetch.compiler_archive(self.root / "two", config)  # fetched again, and the cache mended
+        self.assertEqual(entry.read_bytes(), good)
+        entry.write_bytes(b"changed")
+        (self.root / "clang-4.0.1.tar.xz").unlink()
+        with self.assertRaises(OSError):  # the changed copy is not a fallback when the fetch fails
+            fetch.compiler_archive(self.root / "three", config)
+        self.assertFalse(entry.exists())
+        self.assertFalse((self.root / "three/build/compilers/clang-4.0.1").exists())
+
+    def test_a_pinned_value_that_is_no_sha256_names_no_cache_file(self):
+        (self.root / "victim").write_bytes(b"keep")
+        (self.root / "asset").write_bytes(b"ELF")
+        for value in ("../victim", str(self.root / "victim"), "A" * 64):
+            with self.assertRaisesRegex(ValueError, "refusing"):
+                fetch.download((self.root / "asset").as_uri(), value, self.root / "out")
+        self.assertEqual((self.root / "victim").read_bytes(), b"keep")
+        self.assertFalse((self.root / "cache").exists())
+
+    def test_archives_unused_for_long_are_removed_when_another_is_kept(self):
+        cache = self.root / "cache"
+        cache.mkdir()
+        old, recent, part = cache / ("a" * 64), cache / ("b" * 64), cache / ".stopped.part"
+        for path in (old, recent, part):
+            path.write_bytes(b"x")
+        long_ago = time.time() - (fetch.CACHE_DAYS + 1) * 86400
+        os.utime(old, (long_ago, long_ago))
+        os.utime(part, (long_ago, long_ago))
+        fetch.compiler_archive(self.root / "one", self._archive())
+        self.assertEqual(sorted(p.name for p in cache.iterdir()),
+                         sorted([recent.name, self._archive()["compiler_download"]["sha256"]]))
 
 
 class _Project:

@@ -27,7 +27,9 @@ executable's SHA-1, and `<orig>` its path in the repository.
    in `build/` is used.
 2. Copy the original executable from the runner's read-only folder to `<orig>` and check it:
    `install -D -m 0444 /opt/decomp-ci/orig/... <orig>`, then `echo "<sha1>  <orig>" | sha1sum -c -`. A symlink
-   does not work, because zkit refuses links that lead out of the repository.
+   does not work, because zkit refuses links that lead out of the repository. A Switch target can instead take
+   it from the game's packages in the runner's read-only folder: `zkit extract <folder>` writes `<orig>` and
+   checks it against the target's `sha1` (a .nup needs no keys).
 3. Baseline: `zkit ci report --sha "$BASE_SHA" --out "$RUNNER_TEMP/baseline.json"`, where `BASE_SHA` is
    `github.event.pull_request.base.sha`. When there is none, check out the base commit, build it, copy its
    report, and check out the merge commit again.
@@ -141,4 +143,6 @@ docker run -d --name decomp-runner --restart unless-stopped \
 ```
 
 The registration token comes from Settings → Actions → Runners → New self-hosted runner and is only needed for
-the first start. Each run starts from a clean checkout, so it downloads the build tools again (a few hundred MB).
+the first start. Each run starts from a clean checkout, but the build tools' archives come from zkit's download
+cache in the runner's home (`~/.cache/zkit/downloads`, each checked against its pinned SHA-256 whenever it is
+used), so only the first run fetches them.
