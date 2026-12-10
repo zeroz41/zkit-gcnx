@@ -263,6 +263,14 @@ class ConfigureTests(unittest.TestCase):
         # `zkit try` compiles candidates with exactly this command
         found, workdir, source = candidate.compile_command(Project.load(self.manifest), "t", units[0])
         self.assertEqual((found, workdir, source), (argv, self.game, "src/game/Enemy.cpp"))
+        # a top-level build.ninja whose rule wraps the compiler and compiles a staged copy: still the plan's command
+        (self.game / "build.ninja").write_text("subninja build/build.ninja\n")
+        wrapped = subprocess.CompletedProcess([], 0, "python -m zkit.build stages - x -c build/T/rooted/game/Enemy.cpp"
+                                                     " -o build/T/src/game/Enemy.o\n", "")
+        with mock.patch("zkit.candidate.subprocess.run", return_value=wrapped):
+            found, workdir, source = candidate.compile_command(Project.load(self.manifest), "t", units[0])
+        self.assertEqual((found, workdir, source), (argv, self.game, "src/game/Enemy.cpp"))
+        (self.game / "build.ninja").unlink()
         # another target built last from the same source: its command builds its own object, not this one
         database = self.game / "build/compile_commands.json"
         entries = json.loads(database.read_text())

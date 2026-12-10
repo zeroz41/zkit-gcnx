@@ -39,6 +39,13 @@ def compile_command(project: Project, target: str, unit: dict) -> tuple[list[str
         if planned is None:
             raise ValueError(f"Unit {unit.get('name')} has no source file yet")
         return planned
+    # A zkit build: the command its plan compiles the unit with. Its ninja rule may wrap the compiler (`stages`
+    # runs an optimizer and a backend) and compile a staged copy of the source, so it is not a compiler command.
+    from . import build
+    if build.settings(project.target(target)) is not None:
+        planned = _planned_command(project, target, unit)
+        if planned is not None and planned[2] == source:
+            return planned
     # The build's own rule first: a compile_commands.json beside a ninja build is often an editor database
     # (clangd) whose compiler is not the one that builds the objects.
     if (root / "build.ninja").is_file():
