@@ -41,6 +41,12 @@ if "link" in argv:
     if os.environ.get("STAND_IN_CORRUPT"):
         data[-1] ^= 1
     (out / "main.dol").write_bytes(bytes(data))
+    if os.environ.get("STAND_IN_MARK"):   # as zkit link does: mark the report, then leave the DOL newer than it
+        with open(os.environ["STAND_IN_MARK"], "a") as runs:
+            runs.write("link\\n")
+        report = Path("build/T/report.json")
+        report.write_text(report.read_text() + " ")
+        os.utime(out / "main.dol")
     sys.exit(0)
 sys.exit(main(argv))
 """
@@ -332,6 +338,30 @@ class NinjaRunTests(unittest.TestCase):
                 self.assertFalse((game / "build/T/ok").exists())
 
 
+    @unittest.skipIf(os.name == "nt", "the stand-in objdiff-cli is a script")
+    def test_a_link_that_marks_the_report_leaves_nothing_to_do(self):
+        """The link marks the units it proves in the report, an input of its own edge: the next ninja run has
+        nothing to do, not another link."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            objdiff = root / "objdiff-cli"   # writes a report with nothing in it
+            objdiff.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                               "Path(sys.argv[sys.argv.index('-o') + 1]).write_text('{\"units\": []}')\n")
+            objdiff.chmod(0o755)
+            manifest = gamecube_project(root, sources=False, objdiff_cli=str(objdiff))
+            stand_in = root / "stand_in.py"
+            stand_in.write_text(STAND_IN, encoding="utf-8")
+            game, runs = root / "game", root / "links.txt"
+            with mock.patch.object(build, "has_link", return_value=True):
+                build.configure(Project.load(manifest), zkit=[sys.executable, str(stand_in), "--project",
+                                                              str(manifest)])
+            environment = {"STAND_IN_ORIGINAL": str(game / "orig/main.dol"), "STAND_IN_MARK": str(runs)}
+            with mock.patch.dict(os.environ, environment):
+                for _ in range(2):
+                    self.assertEqual(build.run_ninja(game, ["build/T/link/main.dol"], quiet=True), 0)
+            self.assertEqual(runs.read_text(), "link\n")
+
+
 class ToolTests(unittest.TestCase):
     def test_depfile_from_wibo_and_sha1_check(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -568,6 +598,8 @@ class SwitchBuildTests(unittest.TestCase):
             self.assertTrue(all(s["matches_header"] is None for s in good["segments"]))   # an ELF: no hashes
             marked = json.loads(report.read_text())
             self.assertEqual([u["metadata"].get("complete") for u in marked["units"]], [True, True])
+            for output in (Path(good["out"]), game / "build/test/link/link.json"):   # newer than the report they
+                self.assertGreaterEqual(output.stat().st_mtime_ns, report.stat().st_mtime_ns)   # read: ninja is done
             self.assertEqual(marked["measures"]["complete_units"], 2)
             self.assertEqual(marked["units"][1]["measures"]["matched_data"], "4")
             self.assertEqual(good["collected"], 0)

@@ -1148,14 +1148,16 @@ def _link(ninja: Ninja, project: Project, name: str, target: dict[str, Any], con
     """The link and its check. GameCube: `zkit link` relinks the executable from delinked and compiled objects
     with the project's mwld, then the DOL's SHA-1 is compared with the pinned one ([DOL, check stamp]). Switch:
     `zkit link` places the compiled objects into the original module, proves it identical (segment SHA-256s) and
-    marks the units it proves linked in the report ([NSO, its link.json]). [] when there is nothing to link."""
+    marks the units it proves linked in the report ([NSO, its link.json]). [] when there is nothing to link.
+    The report is an input of the link it marks, which then leaves its outputs newer: restat has ninja log their
+    times (from 1.12 it logs a command's start), so the next run does not link again."""
     if config["platform"] == "switch":
         if not paths.report or not any(i == paths.report for i in inputs):
             notes.append("no link: it reads the report, and there is none")
             return []
         module = target.get("module") or name
         ninja.rule("zkit_nxlink", _command(zkit) + " --target $target link --out $outdir",
-                   description="ZKIT LINK $target")
+                   description="ZKIT LINK $target", restat="1")
         nso, record = f"{paths.link}/{module}.nso", f"{paths.link}/link.json"
         splits = _relative(project.file(target["repository"], target["splits"]), root)
         ninja.build([nso], "zkit_nxlink", implicit=[splits, *inputs], implicit_outputs=[record],
@@ -1179,7 +1181,7 @@ def _link(ninja: Ninja, project: Project, name: str, target: dict[str, Any], con
                rspfile="$out.rsp", rspfile_content="$in_newline", description="LINK $out")
     ninja.build([f"{paths.link}/{module}.elf"], "link", variables={"ldflags": _command(words(config.get("ldflags")))})
     ninja.rule("zkit_link", _command(zkit) + f" --target $target link --out $outdir --build {_command([NINJA])}",
-               description="ZKIT LINK $target")
+               description="ZKIT LINK $target", restat="1")
     dol = f"{paths.link}/{module}.dol"
     splits = _relative(project.file(target["repository"], target["splits"]), root)
     ninja.build([dol], "zkit_link", implicit=[splits, *inputs], variables={"target": name,

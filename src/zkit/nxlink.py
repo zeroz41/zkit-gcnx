@@ -31,6 +31,7 @@ import bisect
 import collections
 import hashlib
 import json
+import os
 import re
 import struct
 from dataclasses import dataclass, field
@@ -367,6 +368,9 @@ def link(project: Project, target: str, out: Path, compiled: str = "functions", 
                                                  for section, spans in u.ranges.items()} for u in units}
             result["report_updated"] = apply_link(report, [u.rsplit(".", 1)[0] for u in linked], ranges,
                                                   report_objects(project, target))
+            if result["report_updated"]:   # the report is an input of the link: newer outputs, or ninja links again
+                for path in (nso, out / "link.json"):
+                    os.utime(path)
     return result
 
 
