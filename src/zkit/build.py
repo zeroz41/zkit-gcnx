@@ -274,10 +274,19 @@ def rule_file(root: Path, setting: str, name: str, suffix: str) -> Path:
     return path
 
 
-def rule_tag(names: list[str]) -> str:
+# The longest file name Linux, macOS and Windows file systems take (bytes, or UTF-16 units on NTFS).
+NAME_MAX = 255
+
+
+def rule_tag(names: list[str], room: int = NAME_MAX) -> str:
     """The rules' file names without their folders and suffixes, joined by `+`: the name of a patched copy or an
-    edited header folder."""
-    return "+".join(Path(name).name.split(".")[0] for name in names)
+    edited header folder. When that is longer than `room` (what is left of a file name's NAME_MAX), it is the
+    number of rules and the first 16 hex digits of the joined names' SHA-256 (`13rules_0123456789abcdef`), so a
+    long list of rules still names a file; it has no `-`, so a clang copy still reads its mode from its name."""
+    tag = "+".join(Path(name).name.split(".")[0] for name in names)
+    if len(tag.encode("utf-8")) <= room:
+        return tag
+    return f"{len(names)}rules_{hashlib.sha256(tag.encode('utf-8')).hexdigest()[:16]}"
 
 
 def plugin_source(root: Path, name: str) -> Path:
@@ -379,8 +388,9 @@ def patched_clang(root: Path, clang: Path, names: list[str], rules: list[str] = 
     picks the patch, each edit's old bytes are checked, an ad hoc code signature's page hashes are made again
     (refresh_code_signature), and the result must have the patch's SHA-256); None when
     a rule has no patch for it. The copy lies beside `clang`, so it finds the same resource folder, named
-    `<name>-<plugins and rules>` (clang's driver reads its mode from its name without the last `-` part, so a
-    clang++ copy is still clang++); it is made once and made again when its bytes are not the expected ones."""
+    `<name>-<plugins and rules>` (rule_tag: a list too long for a file name gives its count and a hash instead;
+    clang's driver reads its mode from its name without the last `-` part, so a clang++ copy is still clang++); it
+    is made once and made again when its bytes are not the expected ones."""
     for name in names:
         plugin_source(root, name)
     tables = [("build.clang_plugins", name, plugin_patches(root, name)) for name in names] + \
@@ -401,7 +411,8 @@ def patched_clang(root: Path, clang: Path, names: list[str], rules: list[str] = 
         if digest != patch["patched_sha256"]:
             raise ValueError(f"{setting}: {name}'s patch for {clang} gave SHA-256 {digest}, not "
                              f"{patch['patched_sha256']}")
-    tag = rule_tag([name for _, name, _ in tables])
+    room = NAME_MAX - len(f"{clang.stem}-{clang.suffix}.partial".encode("utf-8"))
+    tag = rule_tag([name for _, name, _ in tables], room)
     out = clang.with_name(f"{clang.stem}-{tag}{clang.suffix}")
     if out.is_file() and hashlib.sha256(out.read_bytes()).hexdigest() == digest:
         return out

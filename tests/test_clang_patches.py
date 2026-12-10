@@ -229,6 +229,26 @@ class ClangPatchesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "build.clang_plugins: no .cpp file 'rules/named.txt'"):
                 build.patched_clang(root, clang, ["rules/named.txt"])
 
+    def test_a_copy_named_by_a_long_list_of_rules_still_fits_a_file_name(self):
+        data = bytes(range(256)) * 2
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            clang = root / "clang++.exe"
+            clang.write_bytes(data)
+            rules, current = [], data
+            for index in range(13):
+                patch = fake_patch(current, 0x10 + 2 * index, b"\x66\x90")
+                rules.append(write_rule(root, f"rules/a_rather_long_rule_name_number_{index:02}.json", [patch]))
+                current = current[:0x10 + 2 * index] + b"\x66\x90" + current[0x12 + 2 * index:]
+            joined = "+".join(Path(rule).stem for rule in rules)
+            self.assertGreater(len(f"clang++-{joined}.exe"), build.NAME_MAX)
+            copy = build.patched_clang(root, clang, [], rules)
+            digest = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
+            self.assertEqual(copy, root / f"clang++-13rules_{digest}.exe")
+            self.assertEqual(copy.read_bytes(), current)
+            self.assertEqual(build.patched_clang(root, clang, [], rules[:2]),
+                             root / "clang++-a_rather_long_rule_name_number_00+a_rather_long_rule_name_number_01.exe")
+
     def test_a_patch_may_take_another_patchs_edits(self):
         edits = [{"offset": "0x10", "old": "1011", "new": "6690", "why": "a nop"}]
         patches = [{"release": "official", "sha256": "a" * 64, "patched_sha256": "b" * 64, "edits": edits},
