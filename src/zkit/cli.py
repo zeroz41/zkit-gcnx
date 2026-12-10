@@ -1064,7 +1064,8 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
             fetched = build.ensure_downloads(project, build.build_targets(project, here, args.target),
                                              not args.download_build_tools) \
                 if args.download or args.download_build_tools else []
-            data = {**build.configure(project, here, args.target), "downloaded": fetched}
+            data = {**build.configure(project, here, args.target, download="all" if args.download else
+                                      "build-tools" if args.download_build_tools else None), "downloaded": fetched}
         else:
             data = build.build(project, here, args.target, args.targets, args.jobs, args.keep_going,
                                args.download or args.download_build_tools, quiet=args.json,

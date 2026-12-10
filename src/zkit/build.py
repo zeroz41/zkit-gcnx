@@ -655,10 +655,15 @@ def zkit_command(project: Project) -> list[str]:
     return [sys.executable, "-m", "zkit.cli", "--project", str(project.path)]
 
 
+DOWNLOAD_FLAGS = {"all": "--download", "build-tools": "--download-build-tools"}
+
+
 def configure(project: Project, repository: str | None = None, only: str | None = None,
-              zkit: list[str] | None = None) -> dict[str, Any]:
+              zkit: list[str] | None = None, download: str | None = None) -> dict[str, Any]:
     """Write build/build.ninja, objdiff's project file and build/compile_commands.json for the targets with
-    `build` settings; report what each target builds and what it lacks."""
+    `build` settings; report what each target builds and what it lacks. When ninja rewrites the file (its inputs
+    changed), it configures the same way: `only` the same target, and with `download` ("all" or "build-tools"),
+    fetching first what a changed project file now pins."""
     names = build_targets(project, repository, only)
     repositories = {project.target(name)["repository"] for name in names}
     if len(repositories) > 1:
@@ -673,7 +678,9 @@ def configure(project: Project, repository: str | None = None, only: str | None 
     ninja.variable("ninja_required_version", "1.10")
     ninja.variable("builddir", "build")  # ninja's own log and lock, out of the repository's top folder
     ninja.lines.append("")
-    ninja.rule("configure", _command(zkit) + " configure", generator="1", description="CONFIGURE $out")
+    again = [*zkit, *(["--target", only] if only else []), "configure",
+             *([DOWNLOAD_FLAGS[download]] if download else [])]
+    ninja.rule("configure", _command(again), generator="1", description="CONFIGURE $out")
     ninja.rule("sha1", _command(python) + " sha1 $in $sha1 $out", description="SHA-1 $in")
     # generator: rerun only when the splits, symbols, original or zkit change, never for a changed command line
     ninja.rule("delink", _command(zkit) + " --target $target delink --splits $splits --out $outdir",
@@ -1239,7 +1246,8 @@ def build(project: Project, repository: str | None = None, only: str | None = No
     """Configure, then run ninja; what was built and where each target's report and link stand."""
     names = build_targets(project, repository, only)
     fetched = ensure_downloads(project, names, analysis) if download else []
-    configured = configure(project, repository, only)
+    configured = configure(project, repository, only,
+                           download=("all" if analysis else "build-tools") if download else None)
     code = run_ninja(Path(configured["root"]), list(targets), jobs, keep_going, quiet)
     root = Path(configured["root"])
     for name, row in configured["targets"].items():

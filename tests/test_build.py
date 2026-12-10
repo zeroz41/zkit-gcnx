@@ -212,6 +212,25 @@ class ConfigureTests(unittest.TestCase):
             result = build.configure(Project.load(manifest))
         self.assertIn("1 units in no category (first: game/Player.cpp)", result["targets"]["t"]["notes"])
 
+    def test_ninja_configures_again_the_way_the_file_was_configured(self):
+        def rule() -> str:
+            text = (self.game / "build/build.ninja").read_text()
+            return text.split("rule configure\n  command = ", 1)[1].split("\n", 1)[0]
+
+        self.configure()
+        self.assertTrue(rule().endswith(" configure"))
+        self.assertNotIn("--target", rule())
+        project = Project.load(self.manifest)
+        with mock.patch.object(build, "has_link", return_value=False):
+            build.configure(project, only="t", download="build-tools")
+            self.assertTrue(rule().endswith(" --target t configure --download-build-tools"))
+            with mock.patch.object(build, "ensure_downloads", return_value=[]), \
+                    mock.patch.object(build, "run_ninja", return_value=0):
+                build.build(project, download=True)
+                self.assertTrue(rule().endswith(" configure --download"))
+                build.build(project, only="t")
+                self.assertTrue(rule().endswith(" --target t configure"))
+
     def test_ninja_file_objdiff_and_compile_commands(self):
         result = self.configure(units={"game/*": {"compiler": "GC/1.2.5n", "extra_cflags": "-DGAME"},
                                        "game/Enemy.cpp": {"extra_cflags": ["-O4,s"]}})
