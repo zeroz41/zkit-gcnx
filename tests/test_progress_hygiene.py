@@ -237,6 +237,7 @@ class ProgressTests(unittest.TestCase):
             shown = json.loads(page.split('id="data">')[1].split("</script>")[0])
             self.assertEqual([r["label"] for r in shown["reports"]], ["t", "u"])   # every target, as the table
             self.assertEqual((data["badges"]["target"], said.count("badges of t")), ("t", 1))
+            self.assertIn("\nt: code 100.00% matched (90.00% linked), data 75.00%, functions 1 of 4\n", said)
             badges = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in (root / "site/badges").iterdir()}
         self.assertEqual({name: (b["label"], b["message"], b["color"]) for name, b in badges.items()}, {
             "code": ("code matched", "100.00%", "brightgreen"), "code-linked": ("code linked", "90.00%", "green"),
