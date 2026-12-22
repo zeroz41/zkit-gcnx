@@ -114,7 +114,7 @@ section count).
 | `variants` | Named groups of sibling names for `reuse --variants`. |
 | `processes` | Extra program names (regexes) that `activity` reports, such as your emulator or test runner. |
 | `long_running` | Regexes for processes the brief warns about after 45 minutes. |
-| `agents_anywhere` | `true` to report Claude/Codex sessions in any folder, not only inside or above the repos. |
+| `agents_anywhere` | `true` to report Claude/Codex/Gemini sessions in any folder, not only inside or above the repos. |
 
 ## Full example: a decomp and a PC port
 
@@ -165,8 +165,8 @@ section count).
 `lookup --body` and `drift` leave them out.
 
 Keep a project file with your own rules, lessons and evals outside this repo (for example next to your decomp), and
-point `knowledge` at your lessons folder. `zkit setup <file>` registers it, indexes, and connects Claude Code and
-Codex (`zkit use <file>` only registers it).
+point `knowledge` at your lessons folder. `zkit setup <file>` registers it, indexes, and connects Claude Code,
+Codex and Gemini / Antigravity (`zkit use <file>` only registers it).
 
 ## Native-port architecture and inventory audits
 

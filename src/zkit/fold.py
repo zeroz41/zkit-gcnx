@@ -617,6 +617,18 @@ def plan(project, target: str, only: Iterable[str] | None = None, limit: int = 0
         objects_in[o.section].append(o)
     pooled = units_mod._pooled_literals(program, {o for o in program.objects
                                                   if o.section in units_mod.LITERAL_SECTIONS})
+    root = project.root(config["repository"])
+    copies_cache: dict[str, set[str]] = {}
+
+    def copies(unit: str) -> set[str]:
+        """The inline copies the unit's own build emits (its weak functions)."""
+        if unit not in copies_cache:
+            from .elf import Elf
+            base = (objdiff.get(unit) or {}).get("base_path")
+            path = root / base if base else None
+            copies_cache[unit] = {y.name for y in Elf.load(path).symbols if y.kind == "func" and y.bind == "weak"} \
+                if path and path.is_file() else set()
+        return copies_cache[unit]
     wanted = set(only or ())
     out = []
     for members in groups.values():
@@ -628,7 +640,7 @@ def plan(project, target: str, only: Iterable[str] | None = None, limit: int = 0
             """The group, or when two of its parts are two files, the pieces left by cutting the weakest link
             between each such pair (a run of parts no evidence joins is dropped)."""
             group = _group(program, parts, set(members), by_unit, owners, objects_in, users, initializers, pooled,
-                           because)
+                           because, copies)
             conflicts = group.pop("conflicts")
             if not conflicts:
                 return [group]
@@ -754,7 +766,7 @@ def _claimed(owners, section: str, lo: int, hi: int, parts: list[str]) -> list[s
 
 
 def _group(program, parts: list[str], paired: set[str], by_unit, owners, objects_in, users, initializers, pooled,
-           because) -> dict[str, Any]:
+           because, copies: Callable[[str], set[str]] = lambda unit: set()) -> dict[str, Any]:
     text = program.platform.text
     mine = [by_unit[p] for p in parts]
     ranges = union(mine)
@@ -810,11 +822,15 @@ def _group(program, parts: list[str], paired: set[str], by_unit, owners, objects
     with_init = [p for p in parts if initializers.get(p)]
     if program.platform.name == "gamecube":      # CodeWarrior writes a file's static initializer after its code
         for part, after in zip(parts, parts[1:]):
-            last = max((f for f in program.functions if owners.at(f.address) == part), key=lambda f: f.address,
-                       default=None)
+            last = max((f for f in program.functions if owners.at(f.address) == part
+                        and not CW_GENERATED.search(f.name or "")), key=lambda f: f.address, default=None)
             if last is not None and program.function_index.get(last.address) in initializers.get(part, ()):
                 two_files.append(f"{Path(part).name} ends with its static initializer {last.name}: the file ends "
                                  f"there, before {Path(after).name}")
+                conflicts.append((part, after))
+            elif last is not None and last.name in copies(part):
+                two_files.append(f"{Path(part).name} ends with an inline copy it emits, {last.name}: a file emits "
+                                 f"its copies at its end, before {Path(after).name}")
                 conflicts.append((part, after))
     if len(with_init) > 1:
         two_files.append(f"two static initializers: {', '.join(Path(p).name for p in with_init)}")
@@ -825,6 +841,7 @@ def _group(program, parts: list[str], paired: set[str], by_unit, owners, objects
             "evidence": [e for a, b in zip(parts, parts[1:]) for e in because.get(frozenset((a, b)), [])][:6],
             "ranges": {s: [text(a), text(b)]
                        for s, (a, b) in sorted(ranges.items(), key=lambda kv: _section_key(kv[0]))},
+            "part_ranges": {u.unit: {sec: [text(a), text(b)] for sec, (a, b) in u.ranges.items()} for u in mine},
             "foreign": foreign, "unclaimed": unclaimed, "two_files": two_files, "conflicts": conflicts,
             "extend": {s: [text(a), text(b)] for s, (a, b) in extend.items()}, "extend_objects": extend_objects}
 
@@ -878,6 +895,9 @@ def _section_sizes(elf) -> dict[str, int]:
     return dict(out)
 
 
+# what CodeWarrior generates after a static initializer for it (`__arraydtor$17`, the array destructor it registers)
+CW_GENERATED = re.compile(r"\$\d+$")
+DTK_GAP = re.compile(r"gap_[0-9A-Fa-f]{2}_[0-9A-Fa-f]{8}_")
 DATA_SECTIONS = (".rodata", ".data", ".bss", ".sdata", ".sbss", ".sdata2", ".sbss2")
 
 
@@ -927,6 +947,98 @@ def _data_differences(elf, ranges: dict[str, tuple[int, int]], read: Callable[[i
     for name, (lo, hi) in ranges.items():
         if name in DATA_SECTIONS and name not in seen and hi - lo >= slack:
             out.append(f"{name}: the merge emits none of the folded 0x{hi - lo:X} bytes")
+    return out
+
+
+def _misplaced(elf, parts: list[str], part_ranges: dict, ranges: dict[str, tuple[int, int]],
+               originals: dict[str, Path]) -> list[str]:
+    """Where the merge puts a named data object at another offset than the original: the bytes may agree while
+    the objects swap (two vtables, all relocations, emitted in the other order), and the link then moves every
+    reference to them. Named in address order, the first per section."""
+    from .elf import Elf
+    placed = {(elf.sections[y.section].name, y.name): y.value for y in elf.symbols
+              if 0 < y.section < len(elf.sections) and y.kind == "object" and y.name}
+    found: dict[str, tuple[int, str]] = {}
+    for part in parts:
+        path = originals.get(part)
+        if not path or not path.is_file():
+            continue
+        original = Elf.load(path)
+        for y in original.symbols:
+            if not (0 < y.section < len(original.sections)) or y.kind != "object" or not y.name \
+                    or y.name.startswith(("@", "...")) or DTK_GAP.match(y.name):
+                continue
+            name = original.sections[y.section].name
+            held = (part_ranges.get(part) or {}).get(name)
+            if name not in DATA_SECTIONS or not held or name not in ranges or (name, y.name) not in placed:
+                continue
+            at = int(held[0], 16) + y.value
+            want, got = at - ranges[name][0], placed[(name, y.name)]
+            if got != want and (name not in found or at < found[name][0]):
+                found[name] = (at, f"{name}: the merge puts {y.name} at +0x{got:X}; the original has it at "
+                                   f"+0x{want:X} (0x{at:X})")
+    return [message for _, message in sorted(found.values())]
+
+
+def _packed(elf, parts: list[str], part_ranges: dict, originals: dict[str, Path],
+            read: Callable[[int, int], bytes] | None) -> list[str]:
+    """Where the original pads between two parts' data and the merge does not: the original has fewer than 32 zero
+    bytes between the left part's last object and the right part's first, and either the merge puts that first
+    object right after all of the left part's, or the merge emits exactly the parts' objects less those pads (it
+    ordered them otherwise). A file's sections are padded at its end, so the parts were two object files."""
+    from .elf import SHT_NOBITS, Elf
+
+    def objects(path: Path, name: str) -> list[tuple[int, int, str]]:
+        found = Elf.load(path)
+        return sorted((y.value, y.size, y.name) for y in found.symbols if 0 < y.section < len(found.sections)
+                      and found.sections[y.section].name == name and y.kind == "object" and y.name
+                      and not DTK_GAP.match(y.name))     # dtk names the padding it delinks: not an object
+
+    sections = {s.name: s for s in elf.sections}
+    emitted = _section_sizes(elf)
+    placed = {(elf.sections[y.section].name, y.name): y.value for y in elf.symbols
+              if 0 < y.section < len(elf.sections) and y.kind == "object"}
+    out = []
+    for name in DATA_SECTIONS:
+        held = sorted((tuple(int(v, 16) for v in (part_ranges.get(p) or {})[name]), p) for p in parts
+                      if name in (part_ranges.get(p) or {}))
+        if len(held) < 2 or name not in sections:
+            continue
+        lo = held[0][0][0]
+        pads, found = [], None
+        for ((a0, _), left), ((a1, _), right) in zip(held, held[1:]):
+            if not all(originals.get(p) and originals[p].is_file() for p in (left, right)):
+                continue
+            mine, theirs = objects(originals[left], name), objects(originals[right], name)
+            first = next(((at, n) for at, _, n in theirs if not n.startswith(("@", "..."))), None)
+            if not mine or first is None or first[0] or (name, first[1]) not in placed:
+                continue
+            end = a0 + max(at + size for at, size, _ in mine)
+            if not 0 < a1 - end < 32:
+                continue
+            if sections[name].type != SHT_NOBITS and read is not None:
+                try:
+                    if any(read(end, a1 - end)):
+                        continue
+                except ValueError:
+                    continue
+            pads.append((end, a1, left, first[1]))
+            at = placed[(name, first[1])]
+            if found is None and end - lo <= at < a1 - lo:     # the merge kept all of the left part, then did not pad
+                found = (f"{name}: the merge packs {first[1]} at +0x{at:X}; the original pads it to "
+                         f"+0x{a1 - lo:X}, past the end of {Path(left).name}: two object files")
+        (b0, _), last = held[-1]
+        if found is None and pads and originals.get(last) and originals[last].is_file():
+            tail = objects(originals[last], name)
+            if tail:
+                packed = b0 + max(at + size for at, size, _ in tail) - lo - sum(a1 - end for end, a1, _, _ in pads)
+                if emitted.get(name) == packed:     # every object, none of the pads: another order, same files
+                    end, a1, left, first = pads[0]
+                    found = (f"{name}: the merge emits 0x{packed:X} bytes, the parts' objects without the "
+                             f"0x{a1 - end:X} the original pads after {Path(left).name} before {first}: "
+                             f"two object files")
+        if found:
+            out.append(found)
     return out
 
 
@@ -1093,6 +1205,10 @@ def check(project, target: str, only: Iterable[str] | None = None, out: Path | N
                                      variant["needs"]) if planned0 else {}
                 variant["extend"] = {s: [spelled[a], spelled[b]] for s, (a, b) in fit.items()}
                 variant["data"] = _data_differences(built_elf, {**ranges0, **fit}, read)
+                if not variant["data"]:
+                    variant["data"] = _misplaced(built_elf, parts, group.get("part_ranges") or {},
+                                                 {**ranges0, **fit},
+                                                 {p: root / units[p]["target_path"] for p in parts})
                 names = {s.name for s in built_elf.symbols if s.kind == "func"}
                 gained, lost, missing, exact, total = [], [], [], 0, 0
                 for part in parts:
@@ -1115,6 +1231,8 @@ def check(project, target: str, only: Iterable[str] | None = None, out: Path | N
                                 gained.append(symbol.name)
                         elif before.get(symbol.name):
                             lost.append(f"{symbol.name} ({diff.get('differences')} word(s))")
+                variant["packed"] = _packed(built_elf, parts, group.get("part_ranges") or {},
+                                            {p: root / units[p]["target_path"] for p in parts}, read)
                 clean = "DATA" if linked and variant["data"] else "CLEAN"
                 variant.update(status=clean if not lost and not missing else "REGRESSED", exact=exact,
                                total=total, gained=gained, lost=lost, missing=missing)
@@ -1124,6 +1242,9 @@ def check(project, target: str, only: Iterable[str] | None = None, out: Path | N
                                                v["status"] == "COMPILE", -(v.get("exact") or 0)))[0]
         status = best["status"] if best["status"] != "REGRESSED" or len(signatures_seen) == 1 or \
             any(v["status"] == "CLEAN" for v in variants) else "FLAGS"
+        if status != "COMPILE" and best.get("packed"):
+            status = "TWO-FILES"
+            group = {**group, "two_files": list(group.get("two_files") or []) + best["packed"]}
         fitted = best["extend"] if "extend" in best else group.get("extend") or {}
         results.append({**group, "extend": fitted, "planned_extend": group.get("extend") or {},
                         "check": status, "best": best, "variants": variants,
@@ -1583,7 +1704,9 @@ def render_check(data: dict, limit: int = 60) -> str:
                 detail += f", lost {', '.join((best.get('lost') or []) + (best.get('missing') or []))[:100]}"
             if best.get("fixes"):
                 detail += f", {len(best['fixes'])} declaration(s) dropped"
-            if best.get("data"):
+            if best.get("packed") and group["check"] == "TWO-FILES":
+                detail += f"; {best['packed'][0][:140]}"
+            elif best.get("data"):
                 detail += f"; data: {'; '.join(best['data'])[:120]}"
         lines.append(f"{group['check']:9} {group['name']:44} {detail}")
     return "\n".join(lines)

@@ -145,7 +145,7 @@ def _memory_mb() -> tuple[int | None, int | None]:
         return None, None
 
 
-AGENTS = ("claude", "codex")
+AGENTS = ("claude", "codex", "agy", "gemini")
 
 
 def _agent_mb() -> int | None:

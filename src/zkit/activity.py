@@ -19,7 +19,7 @@ from typing import Any
 from .project import Project
 
 # Programs worth reporting. Manifests add their own (`processes`: regexes over the program name).
-PROGRAMS = r"claude|codex|ninja|wibo|mwcceppc\S*|mwldeppc\S*|cmake|ctest|dolphin-emu\S*|dolphin|python\S*|py"
+PROGRAMS = r"claude|codex|agy|gemini|ninja|wibo|mwcceppc\S*|mwldeppc\S*|cmake|ctest|dolphin-emu\S*|dolphin|python\S*|py"
 SEP = r"(?:^|[/\\])"
 END = r"(?:\.exe)?(?:\s|$)"
 INTERESTING = re.compile(f"{SEP}({PROGRAMS}){END}", re.I)
@@ -67,7 +67,7 @@ def _boot_time() -> float:
 
 
 # Reported even when their cwd is outside every repo: other agent sessions and emulators.
-ANYWHERE = re.compile(f"{SEP}(claude|codex|dolphin-emu\\S*){END}", re.I)
+ANYWHERE = re.compile(f"{SEP}(claude|codex|agy|gemini|dolphin-emu\\S*){END}", re.I)
 
 
 def _ancestors() -> set[int]:
@@ -367,16 +367,18 @@ def handoffs(project: Project, repo: str | None = None, limit: int = 3) -> list[
 
 
 def agent_identity() -> str:
-    """Which client session is asking: $ZKIT_AGENT, else the nearest claude/codex ancestor and its pid."""
+    """Which client session is asking: $ZKIT_AGENT, $ANTIGRAVITY_CONVERSATION_ID, else the nearest agent ancestor."""
     if os.environ.get("ZKIT_AGENT"):
         return os.environ["ZKIT_AGENT"]
+    if os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return f"gemini:{os.environ['ANTIGRAVITY_CONVERSATION_ID'][:8]}"
     for pid in sorted(_ancestors()):
         try:
             name = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0", 1)[0].decode(errors="replace")
         except OSError:
             continue
         base = re.split(r"[/\\]", name)[-1].removesuffix(".exe")
-        if base in ("claude", "codex"):
+        if base in ("claude", "codex", "agy", "gemini"):
             return f"{base}:{pid}"
     return "agent"
 

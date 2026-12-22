@@ -1,0 +1,17 @@
+{
+  "name": "zkit",
+  "displayName": "zkit",
+  "version": "0.11.1",
+  "description": "Matching decomps of GameCube and Switch games, and native ports built from them: zkit's own delinker, unit and class recovery and progress reports, plus agent evidence (lookup, callers, original asm and data, compiled-vs-original diffs, port planning, drift and test impact, handoffs).",
+  "author": {
+    "name": "zeroz",
+    "url": "https://github.com/zeroz41"
+  },
+  "homepage": "https://github.com/zeroz41/zkit-gcnx",
+  "repository": "https://github.com/zeroz41/zkit-gcnx",
+  "suggestedPrompts": [
+    "Give me the zkit brief for this repo",
+    "Continue the decomp using zkit-resume and zkit-recover-function",
+    "Run the zkit finish gate and progress check for this repo"
+  ]
+}

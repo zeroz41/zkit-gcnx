@@ -60,6 +60,43 @@ def _codex_plugin() -> tuple[bool | None, str]:
     return False, "not configured"
 
 
+def _gemini_config_dir() -> Path:
+    return Path(os.environ.get("GEMINI_CONFIG_DIR", Path.home() / ".gemini" / "config"))
+
+
+def _gemini_plugin() -> tuple[bool | None, str]:
+    config_dir = _gemini_config_dir()
+    if not config_dir.is_dir():
+        return None, "Gemini/Antigravity config not found"
+    plugin_dir = config_dir / "plugins" / "zkit"
+    manifest = next((p for p in (plugin_dir / "plugin.json",
+                                 plugin_dir / ".gemini-plugin" / "plugin.json",
+                                 plugin_dir / ".antigravity-plugin" / "plugin.json")
+                     if p.is_file()), None)
+    if manifest is None:
+        mcp_path = config_dir / "mcp_config.json"
+        if mcp_path.is_file():
+            try:
+                if "zkit" in json.loads(mcp_path.read_text(encoding="utf-8")).get("mcpServers", {}):
+                    return True, "MCP server entry (no plugin)"
+            except (OSError, ValueError):
+                pass
+        return False, "not installed"
+    cfg_path = config_dir / "config.json"
+    if cfg_path.is_file():
+        try:
+            entry = json.loads(cfg_path.read_text(encoding="utf-8")).get("plugins", {}).get("zkit")
+            if isinstance(entry, dict) and entry.get("enabled") is False:
+                return False, "plugin disabled in user config"
+        except (OSError, ValueError):
+            pass
+    try:
+        version = json.loads(manifest.read_text(encoding="utf-8")).get("version") or "?"
+    except (OSError, ValueError):
+        return False, f"unreadable manifest at {manifest}"
+    return True, f"plugin {version} at {plugin_dir}"
+
+
 def installation() -> dict:
     """On-disk provenance, not a claim about what an already-running client loaded."""
     from . import __version__
@@ -95,6 +132,37 @@ def installation() -> dict:
             except (OSError, ValueError):
                 copies.append({"path": str(path.parent.parent), "current": False, "error": "unreadable manifest"})
         clients[client] = copies
+    gemini_copies = []
+    gemini_root = _gemini_config_dir() / "plugins" / "zkit"
+    gemini_manifest = next((p for p in (gemini_root / "plugin.json",
+                                        gemini_root / ".gemini-plugin" / "plugin.json",
+                                        gemini_root / ".antigravity-plugin" / "plugin.json")
+                            if p.is_file()), None)
+    if gemini_manifest is not None:
+        try:
+            manifest = json.loads(gemini_manifest.read_text(encoding="utf-8"))
+            differences = []
+            if checkout:
+                gemini_src = checkout / ".gemini-plugin"
+                if gemini_src.is_dir():
+                    for original in gemini_src.rglob("*"):
+                        if original.is_file():
+                            rel = original.relative_to(gemini_src)
+                            installed = gemini_root / rel
+                            if not installed.is_file() or installed.read_bytes() != original.read_bytes():
+                                differences.append(rel.as_posix())
+                for original in (checkout / "skills").rglob("*"):
+                    if original.is_file():
+                        rel = original.relative_to(checkout)
+                        installed = gemini_root / rel
+                        if not installed.is_file() or installed.read_bytes() != original.read_bytes():
+                            differences.append(rel.as_posix())
+            gemini_copies.append({"path": str(gemini_root), "version": manifest.get("version"),
+                                  "current": manifest.get("version") == __version__ and not differences,
+                                  "different_files": differences})
+        except (OSError, ValueError):
+            gemini_copies.append({"path": str(gemini_root), "current": False, "error": "unreadable manifest"})
+    clients["gemini"] = gemini_copies
     legacy = CONFIG / "home"
     return {"version": __version__, "distribution_version": distribution_version,
             "package": str(package), "checkout": str(checkout) if checkout else None,
@@ -169,6 +237,9 @@ def doctor(project: Project) -> dict:
     codex, detail = _codex_plugin()
     rows.append(_row({True: "ok", False: "warn", None: "info"}[codex], "Codex plugin", detail,
                      f"codex plugin marketplace add {REPOSITORY} && codex plugin add zkit@zkit"))
+    gemini, detail = _gemini_plugin()
+    rows.append(_row({True: "ok", False: "warn", None: "info"}[gemini], "Gemini / Antigravity plugin", detail,
+                     "zkit setup --refresh-agents"))
     rows.append(_attribution())
     if shutil.which("claude"):
         from .install import AUTO_COMPACT_WINDOW, compact_window_set

@@ -1,0 +1,11 @@
+{
+  "zkit": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "timeout": 30,
+        "command": "zkit hook session-start --client gemini"
+      }
+    ]
+  }
+}

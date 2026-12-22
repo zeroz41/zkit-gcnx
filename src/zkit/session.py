@@ -325,12 +325,12 @@ OWN_AGENTS = {"zkit-worker"}
 
 # Session start records: what a session began from, so its finish gate judges what that session changed.
 
-def record_start(project: Project) -> dict:
+def record_start(project: Project, agent: str | None = None) -> dict:
     """Save a report baseline per target and every repository's HEAD for the calling agent session."""
     from .activity import agent_identity, state_dir
     from .progress import save_baseline
     from .project import git
-    who = agent_identity()
+    who = agent or agent_identity()
     heads = {}
     for name in project.config["repositories"]:
         result = git(project.root(name), "rev-parse", "HEAD")
@@ -384,7 +384,7 @@ def session_review(project: Project, repo: str) -> dict:
         started = datetime.fromisoformat(start["time"])
         age = (datetime.now(timezone.utc) - started).total_seconds() / 60
         mine = [p for p in processes(project) if p.get("repo") == repo and p["age_min"] < age
-                and not re.search(r"(^|[/\\])(claude|codex)(\.exe)?(\s|$)", p["cmd"])]
+                and not re.search(r"(^|[/\\])(claude|codex|agy|gemini)(\.exe)?(\s|$)", p["cmd"])]
         out["processes"] = [{"pid": p["pid"], "age_min": p["age_min"], "cmd": p["cmd"][:120]} for p in mine]
     if _role_of(project, repo) == "decomp" and start:
         deltas = {}

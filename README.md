@@ -1,7 +1,7 @@
 # zkit
 
 zkit is a command-line tool for decompiling GameCube and Switch games, and for building native ports from those
-decomps. It also gives AI coding agents (Claude Code, Codex, or any MCP agent) the evidence they need to work on a
+decomps. It also gives AI coding agents (Claude Code, Codex, Gemini / Antigravity, or any MCP agent) the evidence they need to work on a
 decomp without guessing.
 
 ## What it does
@@ -42,10 +42,19 @@ claude plugin install zkit@zkit
 # Codex
 codex plugin marketplace add zeroz41/zkit-gcnx
 codex plugin add zkit@zkit
+
+# Gemini / Antigravity (installs global plugin into ~/.gemini/config/plugins/zkit)
+zkit setup --refresh-agents
+# From a local checkout:
+zkit setup --refresh-agents --plugin-source /path/to/gcn-zkit
 ```
 
-Any other MCP agent can use `zkit serve`. `zkit setup` (below) installs the plugin for you. The plugin also
-brings `zkit:zkit-worker`, a subagent for parallel matching rounds that carries only the tools that work needs.
+Any other MCP agent can use `zkit serve`. `zkit setup` (below) installs the plugin for you (Claude Code, Codex and
+Gemini / Antigravity). The plugin also brings `zkit:zkit-worker` (`zkit-worker` in Gemini / Antigravity), a subagent
+for parallel matching rounds that carries only the tools that work needs. In Gemini / Antigravity, the global plugin's
+`SessionStart` hook resolves each workspace's registered project automatically, while the global MCP server serves the
+default project (`zkit use <manifest>`); to pin a specific project's MCP server to one workspace, run
+`zkit install gemini --write <repo>` (writes `<repo>/.agents/plugins/zkit/`, keep it untracked).
 
 ## Update
 

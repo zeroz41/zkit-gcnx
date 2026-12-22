@@ -260,13 +260,14 @@ def project_for(directory: Path, candidates: list[Path]) -> Path | None:
 
 
 def connect_agents(dry_run: bool = False, refresh: bool = False, source: str | None = None) -> list[str]:
-    """Add and install the zkit plugin in Claude Code and Codex, for whichever is installed.
+    """Add and install the zkit plugin in Claude Code, Codex and Gemini (Antigravity), for whichever is installed.
 
     Runs the same commands the README lists, by full path (works for .exe and .cmd shims on Windows)."""
     import shutil
     import subprocess
     from . import REPOSITORY
-    from .health import _claude_plugin, _codex_plugin
+    from .health import _claude_plugin, _codex_plugin, _gemini_config_dir, _gemini_plugin
+    from .install import install_gemini_plugin
     origin = source or REPOSITORY
     steps = {"claude": [["plugin", "marketplace", "add", origin], ["plugin", "install", "zkit@zkit"]],
              "codex": [["plugin", "marketplace", "add", origin], ["plugin", "add", "zkit@zkit"]]}
@@ -301,6 +302,20 @@ def connect_agents(dry_run: bool = False, refresh: bool = False, source: str | N
         else:
             said.append(f"{client}: restart it to load zkit" + (" (accept the startup-hook prompt once)"
                                                                     if client == "codex" else ""))
+    gemini_installed = (shutil.which("agy") is not None
+                        or (Path.home() / ".gemini" / "bin" / "agy").is_file()
+                        or _gemini_config_dir().is_dir())
+    if not gemini_installed:
+        said.append("gemini: not installed, skipped")
+    else:
+        gemini_ready, _ = _gemini_plugin()
+        if gemini_ready and not refresh:
+            said.append("gemini: plugin already set up")
+        else:
+            gemini_steps = install_gemini_plugin(source=origin, dry_run=dry_run)
+            said.extend(gemini_steps)
+            if not dry_run and not any(s.startswith("FAILED:") for s in gemini_steps):
+                said.append("gemini: plugin loaded automatically on the next turn (manage in Customizations)")
     return said
 
 

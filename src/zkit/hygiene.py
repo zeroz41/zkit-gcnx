@@ -22,7 +22,7 @@ from .project import Project
 AI_IDENTITY = re.compile(r"\b(claude|anthropic|codex|openai|chatgpt|copilot|gpt-\d|gemini|cursor|devin|aider)\b|"
                          r"noreply@(anthropic|openai)\.com", re.I)
 TRAILER = re.compile(r"^(co-authored-by|generated-by|signed-off-by-ai)\s*:", re.I | re.M)
-GENERATED_LINE = re.compile(r"generated with \[?(claude|codex)|🤖", re.I)
+GENERATED_LINE = re.compile(r"generated with \[?(claude|codex|gemini|antigravity)|🤖", re.I)
 AGENT_DOCS = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".windsurfrules", "CODEX.md", "COPILOT.md")
 AGENT_DIRS = (".claude/", ".codex/", ".agents/", ".cursor/", ".aider", ".gemini/")
 AGENT_NAME = re.compile(r"(?i)(^|[/_-])(agent|worker|brief|handoff|prompt|session|subagent|llm|ai[-_]?notes?)"

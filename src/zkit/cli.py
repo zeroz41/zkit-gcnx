@@ -25,7 +25,7 @@ def default_manifest() -> Path | None:
     return None
 
 
-def find_manifest(explicit: Path | None, strict: bool = False) -> Path | None:
+def find_manifest(explicit: Path | None, strict: bool = False, cwd: Path | None = None) -> Path | None:
     """--project, $ZKIT_PROJECT, zkit.project.json above cwd, a registered project containing cwd, then the
     default project (`zkit use`), then the only registered project. strict: only a project that contains
     cwd (or an explicit one); None when there is none."""
@@ -34,7 +34,7 @@ def find_manifest(explicit: Path | None, strict: bool = False) -> Path | None:
         return explicit
     if os.environ.get("ZKIT_PROJECT"):
         return Path(os.environ["ZKIT_PROJECT"])
-    cwd = Path.cwd()
+    cwd = (cwd or Path.cwd()).expanduser().resolve()
     for directory in [cwd, *cwd.parents]:
         candidate = directory / "zkit.project.json"
         if candidate.is_file():
@@ -84,13 +84,13 @@ def build_parser() -> argparse.ArgumentParser:
     add("projects", help="List registered projects and which one this folder uses")
     c = add("use", help="Register a hand-written manifest and make it the default project")
     c.add_argument("manifest", type=Path)
-    c = add("setup", help="Full install: init (or a project file), index, and connect Claude Code and/or Codex")
+    c = add("setup", help="Full install: init (or a project file), index, and connect Claude Code, Codex and/or Gemini")
     c.add_argument("decomp", type=Path, nargs="?", default=Path("."),
                    help="decomp repo folder (default: here), or your own project .json file")
     c.add_argument("--version", help="game version folder under config/")
     c.add_argument("--native", type=Path, help="optional native port repo to join")
     c.add_argument("--name", help="project id")
-    c.add_argument("--no-agents", action="store_true", help="only set up the decomp; don't touch Claude/Codex")
+    c.add_argument("--no-agents", action="store_true", help="only set up the decomp; don't touch Claude/Codex/Gemini")
     c.add_argument("--refresh-agents", action="store_true", help="refresh installed agent plugins as well")
     c.add_argument("--plugin-source", help="plugin marketplace checkout or repository (default: upstream)")
     c.add_argument("--dry-run", action="store_true", help="show what would change without changing it")
@@ -549,8 +549,10 @@ def build_parser() -> argparse.ArgumentParser:
     add("serve", help="Run the MCP server on stdio")
     c = add("hook", help="Client hook entry points")
     c.add_argument("event", choices=["session-start", "subagent-start"])
+    c.add_argument("--client", choices=["claude", "codex", "gemini"],
+                   help="hook protocol format (default: auto-detect from stdin, else Claude/Codex)")
     c = add("install", help="Print (or write) client configuration for this project")
-    c.add_argument("client", choices=["claude", "codex", "skills", "git-hook"])
+    c.add_argument("client", choices=["claude", "codex", "gemini", "skills", "git-hook"])
     c.add_argument("--write", type=Path, metavar="REPO", help="Write into this repository instead of printing")
     return parser
 
@@ -571,7 +573,7 @@ def _ready(project, notes: list[str], said: str, plugins_next: bool = True) -> s
     for target, (total, rel) in counts.items():
         lines.append(f"{target}: {total or 0} functions indexed" + (f" ({rel} in REL modules)" if rel else ""))
     lines.append(f"index: {stats['files_reindexed']} files in {stats['seconds']} s")
-    lines.append("next: `zkit setup` connects Claude Code / Codex (or see the README)" if plugins_next else
+    lines.append("next: `zkit setup` connects Claude Code / Codex / Gemini (or see the README)" if plugins_next else
                  "next: start your agent in this folder; `zkit doctor` checks everything")
     return "\n".join(lines)
 
@@ -703,10 +705,22 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
         lines += [f"  {'in use' if e['live'] else 'unused'}  {e['bytes'] / 1e6:8.1f} MB  {e['age_days']:5.1f} d  {e['name']}"
                   for e in data["entries"]]
         return data, "\n".join(lines) + ("\n`zkit cache --prune` deletes the unused ones" if data["stale_bytes"] else "")
+    hook_in: dict = {}
+    hook_gemini = False
+    hook_cwd = Path.cwd()
     if args.command == "hook":
-        manifest = find_manifest(args.project, strict=True)
+        hook_in = _hook_input()
+        client = getattr(args, "client", None)
+        hook_gemini = client == "gemini" or (
+            client is None and any(k in hook_in for k in ("conversationId", "workspacePaths", "artifactDirectoryPath")))
+        manifest = None
+        for candidate in _hook_dirs(hook_in):
+            manifest = find_manifest(args.project, strict=True, cwd=candidate)
+            if manifest is not None:
+                hook_cwd = candidate
+                break
         if manifest is None:
-            return None, ""  # not inside a configured repo: no brief, no noise
+            return ({}, "{}") if hook_gemini else (None, "")  # not inside a configured repo: no brief, no noise
         project = Project.load(manifest)
     elif args.command == "serve":
         try:
@@ -1280,13 +1294,18 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
         serve(project)
         return None, ""
     if command == "hook" and args.event == "subagent-start":
-        payload = {"hookSpecificOutput": {"hookEventName": "SubagentStart",
-                                          "additionalContext": session.subagent_context(project, _hook_agent())}}
+        agent_type = str(hook_in.get("agent_type") or "")
+        text = session.subagent_context(project, agent_type)
+        payload = ({"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if hook_gemini else
+                   {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": text}})
         return payload, json.dumps(payload)
     if command == "hook":
-        repo, worktree = project.locate(Path.cwd())
+        repo, worktree = project.locate(hook_cwd)
+        conv_id = hook_in.get("conversationId")
+        hook_who = (f"gemini:{conv_id[:8]}" if isinstance(conv_id, str) and conv_id and not os.environ.get("ZKIT_AGENT")
+                    else None)
         try:
-            session.record_start(project)  # what this session starts from, for its finish gate
+            session.record_start(project, agent=hook_who)  # what this session starts from, for its finish gate
         except Exception:  # noqa: BLE001 - never block a session start
             pass
         try:
@@ -1294,7 +1313,8 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
                                 compact=True)
         except Exception as error:  # noqa: BLE001 - the session must still start, and say why the brief is missing
             text = f"# zkit brief unavailable: {type(error).__name__}: {error}\nRun `zkit doctor`."
-        payload = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+        payload = ({"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if hook_gemini else
+                   {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
         return payload, json.dumps(payload)
     if command == "install":
         from .install import install
@@ -1303,15 +1323,46 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
     raise ValueError(f"Unhandled command {command}")
 
 
-def _hook_agent() -> str:
-    """The agent type in a hook's input (JSON on stdin), or "" when there is none."""
+def _hook_input() -> dict:
+    """The JSON object passed on stdin to a hook, or {} when none is present."""
     import select
     try:
         if sys.stdin is None or sys.stdin.isatty() or not select.select([sys.stdin], [], [], 2)[0]:
-            return ""
-        return str(json.loads(sys.stdin.read() or "{}").get("agent_type") or "")
+            return {}
+        data = json.loads(sys.stdin.read() or "{}")
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError, AttributeError):
-        return ""
+        return {}
+
+
+def _hook_agent() -> str:
+    """The agent type in a hook's input (JSON on stdin), or "" when there is none."""
+    return str(_hook_input().get("agent_type") or "")
+
+
+def _hook_dirs(hook_in: dict) -> list[Path]:
+    """Candidate working directories for a hook: stdin cwd, Antigravity workspacePaths, then process cwd."""
+    candidates: list[Path] = []
+    raw_cwd = hook_in.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd:
+        candidates.append(Path(raw_cwd))
+    raw_ws = hook_in.get("workspacePaths")
+    if isinstance(raw_ws, list):
+        for item in raw_ws:
+            if isinstance(item, str) and item:
+                candidates.append(Path(item))
+    candidates.append(Path.cwd())
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        try:
+            resolved = path.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out or [Path.cwd()]
 
 
 # Commands that compile with a unit's command or read the tree's built objects. In a git worktree of the target's
@@ -1341,6 +1392,8 @@ def main(argv: list[str] | None = None) -> int:
         data, text = run(args)
     except Exception as error:  # noqa: BLE001
         if args.command == "hook":
+            if getattr(args, "client", None) == "gemini":
+                print("{}")
             return 0  # a hook must never block or break the session start
         if not isinstance(error, (OSError, ValueError, KeyError, sqlite3.Error, struct.error, subprocess.SubprocessError)):
             raise

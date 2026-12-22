@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "zkit": {
+      "command": "zkit",
+      "args": [
+        "serve"
+      ]
+    }
+  }
+}

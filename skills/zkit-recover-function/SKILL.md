@@ -41,7 +41,7 @@ The rules are `zkit contract decomp`; this is the loop. objdiff's report decides
 8. **Report the truth.** `zkit progress --since session` gives the session's real delta by address. Report
    matched, placed, named and linked separately; a byte match alone does not finish a class.
 
-Workers: spawn them as `zkit:zkit-worker`, not general-purpose. It carries the contract's rules, the evidence
+Workers: spawn them as `zkit:zkit-worker` (`zkit-worker` in Gemini / Antigravity), not general-purpose. It carries the contract's rules, the evidence
 commands and the cost rules, and none of the tool schemas and skill listings a general agent re-reads on every turn
 (about a quarter of the context per turn). Give each one its unit or functions, its scratch folder and the commit its
 header copies start from; the project's own rules go in a brief file it reads once.
@@ -52,7 +52,7 @@ unit (or a handful of functions), have it keep its state in its files (candidate
 tried and what blocks) and return after about 60 tool calls or when done. Continue unfinished work with a fresh
 worker pointed at those files, not by messaging the long-lived one. Ask for short reports; the coordinator's
 context grows the same way, so it reads results from files and diffs, not transcripts, and keeps its state in notes
-so it can compact early (in Claude Code, an `autoCompactWindow` of about 200000) instead of running near the
+so it can compact early (in Claude Code, an `autoCompactWindow` of about 200000; in Gemini / Antigravity, `/compact`) instead of running near the
 window.
 
 Finish with `zkit-finish`.
