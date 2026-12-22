@@ -155,47 +155,68 @@ def download(url: str, sha256: str, directory: Path) -> Path:
     """Fetch url into a temporary file in directory; refuse it (and remove it) unless its SHA-256 is sha256. The
     download cache's copy is taken instead when it still has that SHA-256 (anything that can write the cache could
     have changed it), and a fresh download is kept there."""
+    return download_verified(url, directory, sha256=sha256)
+
+
+def download_verified(url: str, directory: Path, *, sha256: str = "", sha1: str = "") -> Path:
+    """Fetch url into a temporary file in directory; verify its pinned SHA-256 (or SHA-1 fallback) and cache it."""
+    algo, expected, cache_key = _hash_spec(sha256=sha256, sha1=sha1)
     directory.mkdir(parents=True, exist_ok=True)
-    cached = _cached(sha256, directory)
+    cached = _cached_algo(cache_key, algo, expected, directory)
     if cached is not None:
         return cached
     with tempfile.NamedTemporaryFile(dir=directory, suffix=".part", delete=False) as stream:
         temporary = Path(stream.name)
         try:
             request = urllib.request.Request(url, headers={"User-Agent": "zkit"})
-            with urllib.request.urlopen(request, timeout=120) as response:
-                digest = _copy(response, stream)
+            with urllib.request.urlopen(request, timeout=300) as response:
+                digest = _copy(response, stream, algo)
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
-    if digest != sha256:
+    if digest != expected:
         temporary.unlink(missing_ok=True)
-        raise ValueError(f"{url} has SHA-256 {digest}, not {sha256}: refusing it")
-    _keep(temporary, sha256)
+        raise ValueError(f"{url} has {algo.upper()} {digest}, not {expected}: refusing it")
+    _keep(temporary, cache_key)
     return temporary
 
 
-def _copy(source, destination) -> str:
-    """Copy one open file into another in blocks; the SHA-256 of what was copied."""
-    digest = hashlib.sha256()
+def _hash_spec(*, sha256: str = "", sha1: str = "") -> tuple[str, str, str]:
+    clean256 = sha256.lower().removeprefix("sha256:").strip()
+    if clean256:
+        return "sha256", clean256, clean256
+    clean1 = sha1.lower().removeprefix("sha1:").strip()
+    if clean1:
+        return "sha1", clean1, f"sha1-{clean1}"
+    raise ValueError("Pinned download requires `sha256` (or `sha1`)")
+
+
+def _copy(source, destination, algo: str = "sha256") -> str:
+    """Copy one open file into another in blocks; the hex digest of what was copied."""
+    digest = hashlib.new(algo)
     for block in iter(lambda: source.read(1 << 20), b""):
         digest.update(block)
         destination.write(block)
     return digest.hexdigest()
 
 
-def _cache_entry(sha256: str) -> Path | None:
-    """The cache file for an archive with this SHA-256; None unless it is one (64 hex digits), so a project file's
-    value never names a path outside the cache."""
-    if len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
+def _cache_entry(cache_key: str) -> Path | None:
+    """The cache file for an archive with this pinned digest; None unless valid hex."""
+    body = cache_key.removeprefix("sha1-")
+    expected_len = 40 if cache_key.startswith("sha1-") else 64
+    if len(body) != expected_len or any(c not in "0123456789abcdef" for c in body):
         return None
-    return download_cache() / sha256
+    return download_cache() / cache_key
 
 
 def _cached(sha256: str, directory: Path) -> Path | None:
-    """The cached archive with this SHA-256, copied into a temporary file in directory; None when there is none, or
-    when the copy no longer has that SHA-256 (the cache file is then removed and the archive fetched again)."""
-    entry = _cache_entry(sha256)
+    return _cached_algo(sha256, "sha256", sha256, directory)
+
+
+def _cached_algo(cache_key: str, algo: str, expected: str, directory: Path) -> Path | None:
+    """The cached archive with this pinned digest, copied into a temporary file in directory; None when absent
+    or corrupted."""
+    entry = _cache_entry(cache_key)
     if entry is None or not entry.is_file():
         return None
     temporary = None
@@ -203,14 +224,14 @@ def _cached(sha256: str, directory: Path) -> Path | None:
         with entry.open("rb") as source, \
                 tempfile.NamedTemporaryFile(dir=directory, suffix=".part", delete=False) as stream:
             temporary = Path(stream.name)
-            digest = _copy(source, stream)
+            digest = _copy(source, stream, algo)
     except BaseException as error:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
         if isinstance(error, OSError):
             return None
         raise
-    if digest != sha256:
+    if digest != expected:
         for path in (temporary, entry):
             try:
                 path.unlink(missing_ok=True)
@@ -439,12 +460,13 @@ EMULATES = {"macos-arm64": "macos-x86_64", "windows-arm64": "windows-x86_64"}
 def compiler_archives(spec: Any, place: str | None = None) -> tuple[str | None, list[dict[str, Any]]]:
     """(folder, the archives to fetch on this host) of `build.compiler_download`."""
     def checked(archive: Any) -> dict[str, Any]:
-        if not isinstance(archive, dict) or not archive.get("url") or not archive.get("sha256"):
-            raise ValueError("build.compiler_download: each archive needs `url` and `sha256` (and optionally "
-                             "`folder`, `strip`, `members`)")
+        if not isinstance(archive, dict) or not archive.get("url") or not (archive.get("sha256") or archive.get("sha1")):
+            raise ValueError("build.compiler_download: each archive needs `url` and `sha256` (or `sha1`)")
         return archive
+    if isinstance(spec, list):
+        return None, [checked(archive) for archive in spec]
     if not isinstance(spec, dict):
-        raise ValueError("build.compiler_download is {url, sha256, ...} or {folder, \"<host>\": archive, ...}")
+        raise ValueError("build.compiler_download is {url, sha256, ...}, [{...}, ...], or {folder, \"<host>\": archive, ...}")
     if "url" in spec:
         return spec.get("folder"), [checked(spec)]
     if not spec.get("folder"):
@@ -460,53 +482,199 @@ def compiler_archives(spec: Any, place: str | None = None) -> tuple[str | None, 
 
 def _archive_folder(root: Path, default: str | None, archive: dict[str, Any]) -> Path:
     stem = archive["url"].rstrip("/").rsplit("/", 1)[-1]
-    for suffix in (".tar.xz", ".tar.gz", ".tar.bz2", ".tgz", ".zip", ".deb", ".exe"):
+    for suffix in (".tar.xz", ".tar.gz", ".tar.bz2", ".tgz", ".zip", ".deb", ".exe", ".7z", ".iso"):
         stem = stem.removesuffix(suffix)
     folder = Path(archive.get("folder") or default or f"build/compilers/{stem}").expanduser()
     return folder if folder.is_absolute() else root / folder
 
 
+def _has_marker(folder: Path, marker: str) -> bool:
+    """True when `folder` contains `marker` (exact or case-insensitive path match)."""
+    if not folder.is_dir():
+        return False
+    direct = folder / marker
+    if direct.is_file():
+        return True
+    parts = [p for p in marker.replace("\\", "/").split("/") if p not in ("", ".")]
+    cur = folder
+    for part in parts:
+        if not cur.is_dir():
+            return False
+        hit = None
+        part_low = part.lower()
+        for child in cur.iterdir():
+            if child.name.lower() == part_low:
+                hit = child
+                break
+        if hit is None:
+            return False
+        cur = hit
+    return cur.is_file()
+
+
 def pending_archives(root: Path, config: dict[str, Any], place: str | None = None) -> list[tuple[dict[str, Any], Path]]:
-    """The `build.compiler_download` archives of this host still to unpack, with their folders: all of them while
-    the configured compiler is missing, else those whose folder is not there yet (one pinned beside the compiler
-    later, such as the headers it builds with)."""
+    """The `build.compiler_download` archives of this host still to unpack, with their folders: skip any archive
+    whose compiler/marker is already present in `build/compilers/`."""
     spec = config.get("compiler_download")
     if not spec:
         return []
     default, archives = compiler_archives(spec, place)
     from .build import compiler
     have = compiler(root, config)[0] is not None
-    folders = [(archive, _archive_folder(root, default, archive)) for archive in archives]
-    return [(archive, folder) for archive, folder in folders
-            if not have or not folder.is_dir() or not any(folder.iterdir())]
+    pending: list[tuple[dict[str, Any], Path]] = []
+    for archive in archives:
+        folder = _archive_folder(root, default, archive)
+        marker = archive.get("marker", "")
+        non_empty = folder.is_dir() and any(folder.iterdir())
+        if marker and _has_marker(folder, marker):
+            continue
+        if archive.get("sdk"):
+            if non_empty and not marker:
+                continue
+            pending.append((archive, folder))
+            continue
+        if have and non_empty:
+            continue
+        pending.append((archive, folder))
+    return pending
+
+
+def _unpack_special(archive_path: Path, folder: Path, archive: dict[str, Any], source: str) -> int:
+    """Unpack Windows compiler archives requiring 7z, ISO/MDF, or MSI extraction."""
+    from . import iso, msi
+
+    fmt = (archive.get("format") or "").lower()
+    folder.mkdir(parents=True, exist_ok=True)
+
+    if fmt == "7z":
+        sevenz = msi.find_7z()
+        members = tuple(archive.get("members", ()))
+        strip = int(archive.get("strip", 0))
+        with tempfile.TemporaryDirectory(prefix="zkit-7z-", dir=folder.parent) as tmp:
+            tmp_path = Path(tmp)
+            cmd = [sevenz, "x", "-y", f"-o{tmp_path}", str(archive_path)]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise ValueError(f"7z failed extracting {source}: {res.stderr.strip()}")
+            count = 0
+            for src in sorted(tmp_path.rglob("*")):
+                if not src.is_file():
+                    continue
+                rel = src.relative_to(tmp_path).as_posix()
+                dst = _destination(folder, rel, strip, members, source)
+                if dst is None:
+                    continue
+                shutil.copy2(src, dst)
+                dst.chmod(0o755)
+                count += 1
+            return count
+
+    if fmt == "icl_msi":
+        sevenz = msi.find_7z()
+        sfx_member = archive["sfx_member"]
+        msi_rel = archive["msi"]
+        cab_rel = archive["cab"]
+        prefix = archive["prefix"]
+        lic_member = archive.get("license_member")
+        with tempfile.TemporaryDirectory(prefix="zkit-icl-", dir=folder.parent) as tmp:
+            tmp_path = Path(tmp)
+            sfx_path = tmp_path / "installer.exe"
+            lic_path = tmp_path / "intel.lic"
+            with zipfile.ZipFile(archive_path) as zf:
+                sfx_path.write_bytes(zf.read(sfx_member))
+                if lic_member:
+                    lic_path.write_bytes(zf.read(lic_member))
+            sfx_dir = tmp_path / "sfx"
+            sfx_dir.mkdir()
+            res = subprocess.run([sevenz, "x", "-y", f"-o{sfx_dir}", str(sfx_path)],
+                                 capture_output=True, text=True)
+            if res.returncode != 0:
+                raise ValueError(f"7z failed extracting SFX {sfx_member}: {res.stderr.strip()}")
+            count = msi.extract_msi(sfx_dir / msi_rel, sfx_dir / cab_rel, prefix, folder)
+            if lic_member and lic_path.is_file():
+                dst_lic = folder / "BIN" / "intel.lic"
+                dst_lic.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(lic_path, dst_lic)
+                count += 1
+            return count
+
+    if fmt in ("iso", "iso_7z"):
+        members = tuple(archive.get("members", ()))
+        strip = int(archive.get("strip", 0))
+        layout = archive.get("layout")
+        msi_name = archive.get("msi")
+        msi_prefixes = archive.get("msi_prefixes") or []
+        with tempfile.TemporaryDirectory(prefix="zkit-iso-", dir=folder.parent) as tmp:
+            tmp_path = Path(tmp)
+            if fmt == "iso_7z":
+                sevenz = msi.find_7z()
+                pattern = archive.get("iso_member")
+                cmd = [sevenz, "x", "-y", f"-o{tmp_path}", str(archive_path)]
+                if pattern:
+                    cmd.append(pattern)
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    raise ValueError(f"7z failed extracting ISO from {source}: {res.stderr.strip()}")
+                candidates = sorted(
+                    p for p in tmp_path.rglob("*")
+                    if p.is_file() and p.suffix.lower() in (".mdf", ".iso", ".bin")
+                )
+                if not candidates:
+                    raise ValueError(f"{source}: no .mdf/.iso image found inside 7z archive")
+                iso_path = candidates[0]
+            else:
+                iso_path = archive_path
+            count = iso.extract_iso(iso_path, folder, source=source, members=members, strip=strip, layout=layout)
+            if msi_name and msi_prefixes:
+                msi_low = msi_name.replace("\\", "/").strip("/").lower()
+                msi_dst = tmp_path / "setup.msi"
+                with iso.Iso(iso_path) as image:
+                    found_msi = False
+                    for rel, ext, sz in image.walk():
+                        if rel.lower() == msi_low:
+                            image.extract_file(ext, sz, msi_dst)
+                            found_msi = True
+                            break
+                if not found_msi:
+                    raise ValueError(f"{source}: MSI {msi_name!r} not found in ISO image")
+                count += msi.extract_embedded_cabs(msi_dst, msi_prefixes, folder)
+            return count
+
+    raise ValueError(f"Unknown compiler_download format {fmt!r}")
 
 
 def compiler_archive(root: Path, config: dict[str, Any], place: str | None = None) -> dict[str, Any] | None:
-    """`build.compiler_download`: the project's own pinned compiler, fetched when the configured one is missing.
-    Either one archive for every host, {url, sha256, folder?, strip?, members?}, or archives per host, {folder,
-    "<host>": archive or [archives], ...} with hosts named as `host()` names them (an Arm Mac or Windows without its
-    own takes the x86-64 one). An archive is a zip, tarball, Debian package or NSIS installer (LLVM's Windows
-    releases), unpacked into `folder` (default build/compilers/<archive name>; an archive's own `folder` puts it
-    elsewhere, such as a library the compiler loads from its lib folder), `strip` leading folders dropped (default
-    1, 0 for an installer) and, with `members`, only the files matching those globs kept. With the compiler there,
-    only the archives whose folder is missing are fetched."""
+    """`build.compiler_download`: the project's own pinned compiler/SDK archives, fetched when missing.
+    Accepts one archive dict, a list of archive dicts, or per-host archives. Supports zip, tarball, Debian package,
+    NSIS installer, 7z SFX (`format: "7z"`), Intel C++ MSI zip (`format: "icl_msi"`), ISO / raw 2448-byte MDF ISO
+    (`format: "iso"`), and `.7z`-wrapped ISO/MDF (`format: "iso_7z"`)."""
     pending = pending_archives(root, config, place)
     if not pending:
         return None
     from . import nsis
     from .build import compiler
-    files, urls, top = 0, [], None
+    files, urls, top, checked_compiler = 0, [], None, False
     for archive, folder in pending:
         url = archive["url"]
         top = top or folder
-        temporary = download(url, archive["sha256"].lower().removeprefix("sha256:"), folder.parent)
+        temporary = download_verified(
+            url, folder.parent, sha256=archive.get("sha256", ""), sha1=archive.get("sha1", "")
+        )
         try:
-            strip = int(archive.get("strip", 0 if nsis.is_installer(temporary) else 1))
-            files += unpack(temporary, folder, url, tuple(archive.get("members", ())), strip)
+            if archive.get("format"):
+                files += _unpack_special(temporary, folder, archive, url)
+            else:
+                strip = int(archive.get("strip", 0 if nsis.is_installer(temporary) else 1))
+                files += unpack(temporary, folder, url, tuple(archive.get("members", ())), strip)
         finally:
             temporary.unlink(missing_ok=True)
+        marker = archive.get("marker", "")
+        if marker and not _has_marker(folder, marker):
+            raise ValueError(f"{url} unpacked into {folder}, but expected marker {marker!r} is missing")
+        if not archive.get("sdk"):
+            checked_compiler = True
         urls.append(url)
-    if compiler(root, config)[0] is None:
+    if checked_compiler and compiler(root, config)[0] is None:
         raise ValueError(f"{urls[0]} unpacked into {top}, but the configured compiler {config['compiler']} is still "
                          "not there: point build.compiler at it")
     return {"tool": "compiler", "url": " ".join(urls), "folder": str(top), "files": files}
@@ -523,15 +691,15 @@ def needed(project, name: str, analysis: bool = True) -> list[str]:
     found: dict[str, Any] = {}
     if config is not None and not config.get("objdiff_cli"):
         found["objdiff-cli"] = build.objdiff_cli(root, config)
-    switch = for_target(target).name == "switch"
-    if not switch and config is not None and os.name != "nt" and config.get("wrapper") in (None, "wibo"):
+    plat = for_target(target).name
+    if plat in ("gamecube", "win32") and config is not None and os.name != "nt" and config.get("wrapper") in (None, "wibo"):
         found["wibo"] = build.wrapper(root, config)[0]
-    if analysis and switch:
+    if analysis and plat == "switch":
         mine = managed(root, "llvm")
         for program in ("llvm-objdump", "llvm-cxxfilt"):
             path = shutil.which(program) or (str(mine / "bin" / program) if mine else None)
             found.setdefault("llvm", path if path and Path(path).exists() else None)
-    elif analysis:
+    elif analysis and plat == "gamecube":
         from .asmfile import find_m2c
         from .inspect_dol import _objdump
         from .permute import find_permuter
@@ -564,8 +732,14 @@ def ensure(project, names: list[str], analysis: bool = True) -> list[dict[str, A
         target = project.target(name)
         root = project.root(target["repository"])
         config = settings(target)
-        if config is not None and config["platform"] == "switch":
+        if config is not None and config["platform"] in ("switch", "win32"):
+            seen_compilers: set[tuple[str, str]] = set()
             for own in [config, *({**config, **o} for o in config.get("units", {}).values() if "compiler_download" in o)]:
+                spec = own.get("compiler_download")
+                key = (str(own.get("compiler") or ""), json.dumps(spec, sort_keys=True) if spec else "")
+                if not spec or key in seen_compilers:
+                    continue
+                seen_compilers.add(key)
                 result = compiler_archive(root, own)
                 fetched += [result] if result else []
         for tool in needed(project, name, analysis):

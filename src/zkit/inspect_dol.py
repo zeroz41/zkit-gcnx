@@ -186,8 +186,21 @@ def _disasm(project: Project, target: str, address: int, size: int | None = None
     refresh(project, [])
     db = connect(project)
     from .platform import for_target
-    if for_target(project.target(target)).name == "switch":
+    plat_name = for_target(project.target(target)).name
+    if plat_name == "switch":
         return _disasm_elf(project, target, address, size, max_lines)
+    if plat_name == "win32":
+        from .pe import disasm_x86
+        row = containing(db, target, address)
+        start = address if size is not None or row is None else row["address"]
+        span = size or (row["size"] if row else 0x40)
+        pe = _dol(project, target)
+        text, truncated = disasm_x86(pe, start, span, lambda a: _name(db, target, a), address, max_lines)
+        from .bridge import _status
+        return {"target": target, "address": f"0x{start:08X}", "size": span, "truncated": truncated,
+                "function": _status(row) if row else None,
+                "disassembler": "capstone (x86-32)", "text": text,
+                "source": "original executable bytes"}
     size = None if size is None else max(4, size - size % 4)
     row = containing(db, target, address)
     start = address if size is not None or row is None else row["address"]

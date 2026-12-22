@@ -1019,11 +1019,17 @@ def run(args: argparse.Namespace) -> tuple[object, str]:
     if command == "link":
         from . import link
         from .platform import for_target
-        if for_target(project.target(target)).name == "switch":
+        plat_name = for_target(project.target(target)).name
+        if plat_name == "switch":
             from . import nxlink
             data = nxlink.link(project, target, args.out.expanduser().resolve(), args.compiled,
                                args.splits.expanduser().resolve() if args.splits else None, not args.no_mark)
             return data, render.nxlink(data)
+        if plat_name == "win32":
+            from . import win32link
+            data = win32link.link(project, target, args.out.expanduser().resolve(), args.compiled,
+                                  args.splits.expanduser().resolve() if args.splits else None, not args.no_mark)
+            return data, render.win32link(data)
         data = link.link(project, target, args.out.expanduser().resolve(), args.compiled,
                          args.splits.expanduser().resolve() if args.splits else None,
                          args.build.expanduser().resolve() if args.build else None)

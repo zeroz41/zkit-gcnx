@@ -15,7 +15,7 @@ from pathlib import Path
 SHT_SYMTAB, SHT_STRTAB, SHT_RELA, SHT_NOBITS, SHT_REL, SHT_DYNSYM = 2, 3, 4, 8, 9, 11
 STT_NAMES = {0: "notype", 1: "object", 2: "func", 3: "section", 4: "file", 5: "common", 6: "tls"}
 STB_NAMES = {0: "local", 1: "global", 2: "weak", 10: "unique"}
-MACHINES = {20: "ppc", 21: "ppc64", 40: "arm", 62: "x86_64", 183: "aarch64", 8: "mips"}
+MACHINES = {3: "x86", 20: "ppc", 21: "ppc64", 40: "arm", 62: "x86_64", 183: "aarch64", 8: "mips"}
 
 
 @dataclass(frozen=True)

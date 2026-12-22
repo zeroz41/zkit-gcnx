@@ -101,7 +101,7 @@ def direct_calls(dol: Dol, start: int, size: int) -> list[tuple[int, int]]:
 
 
 SYMBOL_LINE = re.compile(
-    r"^(?P<name>\S+)\s*=\s*(?P<section>[.\w]+):0x(?P<address>[0-9A-Fa-f]+);\s*//(?P<attrs>.*)$")
+    r"^(?P<name>\S+)\s*=\s*(?P<section>[.\w$]+):0x(?P<address>[0-9A-Fa-f]+);\s*//(?P<attrs>.*)$")
 
 
 class Symbol(NamedTuple):  # a tuple: tens of thousands are built per process, and it marshals for the cache
@@ -146,7 +146,7 @@ def duplicate_names(symbols: list[tuple[int, Symbol]]) -> dict[str, list[tuple[i
 
 
 SPLIT_UNIT = re.compile(r"^(?P<unit>\S[^:]*):\s*(?P<attrs>.*)$")
-SPLIT_RANGE = re.compile(r"^\s+(?P<section>[.\w]+)\s+start:0x(?P<start>[0-9A-Fa-f]+)\s+end:0x(?P<end>[0-9A-Fa-f]+)")
+SPLIT_RANGE = re.compile(r"^\s+(?P<section>[.\w$]+)\s+start:0x(?P<start>[0-9A-Fa-f]+)\s+end:0x(?P<end>[0-9A-Fa-f]+)")
 
 
 def read_splits(path: Path) -> list[tuple[str, str, int, int]]:

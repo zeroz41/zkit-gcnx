@@ -105,7 +105,7 @@ def _relocs(elf: Elf, section: Section, start: int, end: int, rename: dict[str, 
     return {word: tuple(tuple(r[i] for r in rows) for i in range(4)) for word, rows in grouped.items()}
 
 
-CONSTANT_SECTIONS = (".rodata", ".sdata2", ".sbss2")  # constant by name: MWCC marks .sdata2 writable
+CONSTANT_SECTIONS = (".rodata", ".sdata2", ".sbss2", ".rdata")  # constant by name: MWCC marks .sdata2 writable
 
 
 def _referenced(elf: Elf, index: int, addend: int, original=None) -> tuple[bytes, int, bool, bool] | None:
@@ -365,7 +365,38 @@ def _find(elf: Elf, name: str):
     functions = elf.functions()
     if name in functions:
         return functions[name]
+    if elf.machine == "x86":
+        if not name.startswith(("_", "?", "@")) and ("_" + name) in functions:
+            return functions["_" + name]
+        if name.startswith("_") and not name.startswith("__") and name[1:] in functions:
+            return functions[name[1:]]
     return None
+
+
+def _x86_same_cdecl_name(xa: tuple, xb: tuple) -> bool:
+    """Match cdecl `_foo` against undecorated `foo` and Win32 stdcall `__imp__Foo@N` against `__imp_Foo`."""
+    if xa[0] != xb[0] or xa[2] != xb[2] or len(xa[1]) != len(xb[1]):
+        return False
+
+    def _norm_imp(s: str) -> str:
+        if s.startswith("__imp_"):
+            b = s[6:]
+            if b.startswith("_"):
+                b = b[1:]
+            if "@" in b:
+                b = b.split("@", 1)[0]
+            return "__imp_" + b
+        return s
+
+    for a, b in zip(xa[1], xb[1]):
+        if a == b or _norm_imp(a) == _norm_imp(b):
+            continue
+        if a.startswith("_") and not a.startswith("__") and a[1:] == b:
+            continue
+        if b.startswith("_") and not b.startswith("__") and b[1:] == a:
+            continue
+        return False
+    return True
 
 
 def _reloc_text(reloc: tuple | None) -> str | None:
@@ -441,34 +472,76 @@ def function_diff(target_path: Path, base_path: Path, name: str, base_name: str 
     sa, sb = original.sections[a.section], built.sections[b.section]
     da = original.data(sa)[a.value:a.value + a.size]
     db = built.data(sb)[b.value:b.value + b.size]
-    ra = _relocs(original, sa, a.value, a.value + a.size, {})
-    rb = _relocs(built, sb, b.value, b.value + b.size, {v: k for k, v in rename.items()})
-    width, machine = 4, original.machine
+    machine = original.machine
     rows = []
     literals = 0
-    for offset in range(0, max(len(da), len(db)), width):
-        wa, wb = da[offset:offset + width], db[offset:offset + width]
-        xa, xb = ra.get(offset), rb.get(offset)
-        if xa and not xb and _same_branch(original, a, offset, wa, xa, wb) or \
-                xb and not xa and _same_branch(built, b, offset, wb, xb, wa):
-            continue
-        if wa != wb or (xa and xb and xa[0] != xb[0]) or bool(xa) != bool(xb):
-            rows.append({"offset": offset, "original": wa.hex(), "compiled": wb.hex(),
-                         "original_reloc": _reloc_text(xa), "compiled_reloc": _reloc_text(xb)})
-        elif xa and xb and (xa[1] != xb[1] or xa[2] != xb[2]):
-            if _same_place(original, xa, built, xb) or _same_alias(original, xa, built, xb) \
-                    or _same_structor(xa, xb) \
-                    or _same_literal(original, xa, built, xb, _access(machine, wa), labels) \
-                    or _same_table(original, xa, built, xb):
-                literals += 1
+    if machine == "x86":
+        ra = _relocs(original, sa, a.value, a.value + a.size, {}, width=1)
+        rb = _relocs(built, sb, b.value, b.value + b.size, {v: k for k, v in rename.items()}, width=1)
+        end = max(len(da), len(db))
+        offset = 0
+        while offset < end:
+            xa, xb = ra.get(offset), rb.get(offset)
+            if xa or xb:
+                wa, wb = da[offset:offset + 4], db[offset:offset + 4]
+                if wa != wb or (xa and xb and xa[0] != xb[0]) or bool(xa) != bool(xb):
+                    rows.append({"offset": offset, "original": wa.hex(), "compiled": wb.hex(),
+                                 "original_reloc": _reloc_text(xa), "compiled_reloc": _reloc_text(xb)})
+                elif xa and xb and (xa[1] != xb[1] or xa[2] != xb[2]):
+                    if _x86_same_cdecl_name(xa, xb) \
+                            or _same_place(original, xa, built, xb) or _same_alias(original, xa, built, xb) \
+                            or _same_literal(original, xa, built, xb, None, labels) \
+                            or _same_table(original, xa, built, xb):
+                        literals += 1
+                    else:
+                        rows.append({"offset": offset, "original": wa.hex(), "compiled": wb.hex(),
+                                     "original_reloc": _reloc_text(xa), "compiled_reloc": _reloc_text(xb),
+                                     "reloc_only": True,
+                                     **({"note": note} if (note := _table_note(original, xa, built, xb)) else {})})
+                elif xa and xb and _section_literal_differs(original, xa, built, xb, None):
+                    rows.append({"offset": offset, "original": wa.hex(), "compiled": wb.hex(),
+                                 "original_reloc": _reloc_text(xa), "compiled_reloc": _reloc_text(xb),
+                                 "reloc_only": True, "note": "the constants these relocations point at differ"})
+                offset += 4
                 continue
-            rows.append({"offset": offset, "original": wa.hex(), "compiled": wb.hex(),
-                         "original_reloc": _reloc_text(xa), "compiled_reloc": _reloc_text(xb), "reloc_only": True,
-                         **({"note": note} if (note := _table_note(original, xa, built, xb)) else {})})
-        elif xa and xb and _section_literal_differs(original, xa, built, xb, _access(machine, wa)):
-            rows.append({"offset": offset, "original": wa.hex(), "compiled": wb.hex(),
-                         "original_reloc": _reloc_text(xa), "compiled_reloc": _reloc_text(xb), "reloc_only": True,
-                         "note": "the constants these relocations point at differ"})
+            ba, bb = da[offset:offset + 1], db[offset:offset + 1]
+            if ba != bb:
+                start_off = offset
+                while offset < end and offset - start_off < 4 and offset not in ra and offset not in rb \
+                        and da[offset:offset + 1] != db[offset:offset + 1]:
+                    offset += 1
+                rows.append({"offset": start_off, "original": da[start_off:offset].hex(),
+                             "compiled": db[start_off:offset].hex(),
+                             "original_reloc": None, "compiled_reloc": None})
+            else:
+                offset += 1
+    else:
+        ra = _relocs(original, sa, a.value, a.value + a.size, {})
+        rb = _relocs(built, sb, b.value, b.value + b.size, {v: k for k, v in rename.items()})
+        width = 4
+        for offset in range(0, max(len(da), len(db)), width):
+            wa, wb = da[offset:offset + width], db[offset:offset + width]
+            xa, xb = ra.get(offset), rb.get(offset)
+            if xa and not xb and _same_branch(original, a, offset, wa, xa, wb) or \
+                    xb and not xa and _same_branch(built, b, offset, wb, xb, wa):
+                continue
+            if wa != wb or (xa and xb and xa[0] != xb[0]) or bool(xa) != bool(xb):
+                rows.append({"offset": offset, "original": wa.hex(), "compiled": wb.hex(),
+                             "original_reloc": _reloc_text(xa), "compiled_reloc": _reloc_text(xb)})
+            elif xa and xb and (xa[1] != xb[1] or xa[2] != xb[2]):
+                if _same_place(original, xa, built, xb) or _same_alias(original, xa, built, xb) \
+                        or _same_structor(xa, xb) \
+                        or _same_literal(original, xa, built, xb, _access(machine, wa), labels) \
+                        or _same_table(original, xa, built, xb):
+                    literals += 1
+                    continue
+                rows.append({"offset": offset, "original": wa.hex(), "compiled": wb.hex(),
+                             "original_reloc": _reloc_text(xa), "compiled_reloc": _reloc_text(xb), "reloc_only": True,
+                             **({"note": note} if (note := _table_note(original, xa, built, xb)) else {})})
+            elif xa and xb and _section_literal_differs(original, xa, built, xb, _access(machine, wa)):
+                rows.append({"offset": offset, "original": wa.hex(), "compiled": wb.hex(),
+                             "original_reloc": _reloc_text(xa), "compiled_reloc": _reloc_text(xb), "reloc_only": True,
+                             "note": "the constants these relocations point at differ"})
     reloc_only = rows and all(r.get("reloc_only") for r in rows)
     out.update(exact=not rows and len(da) == len(db), size=len(da), compiled_size=len(db), differences=len(rows),
                reloc_only=bool(reloc_only), rows=rows[:limit])
@@ -664,6 +737,15 @@ def disassembly(project: Project, target: str, path: Path, function: str, machin
         from .fetch import llvm_tool
         tool = llvm_tool("llvm-objdump")
         args = [tool, "-d", "-r", "--no-show-raw-insn", f"--disassemble-symbols={function}", str(path)] if tool else None
+    elif machine == "x86":
+        from .fetch import llvm_tool
+        tool = llvm_tool("llvm-objdump") or shutil.which("objdump")
+        if tool and "llvm-objdump" in Path(tool).name:
+            args = [tool, "-d", "-r", "--no-show-raw-insn", "--x86-asm-syntax=intel", f"--disassemble-symbols={function}", str(path)]
+        elif tool:
+            args = [tool, "-d", "-r", "--no-show-raw-insn", "-M", "intel", f"--disassemble={function}", str(path)]
+        else:
+            args = None
     else:
         from .inspect_dol import _objdump
         tool = _objdump(project)

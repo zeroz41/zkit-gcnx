@@ -49,6 +49,7 @@ class Machine:
 PPC = Machine("ppc", elf64=False, little=False, e_machine=20, e_flags=0x80000000, pointer=4, absolute=ppc.ADDR32)
 AARCH64 = Machine("aarch64", elf64=True, little=True, e_machine=183, e_flags=0, pointer=8,
                   absolute=aarch64.ABS64)
+X86 = Machine("x86", elf64=False, little=True, e_machine=3, e_flags=0, pointer=4, absolute=1)
 
 SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB, SHT_RELA, SHT_NOTE, SHT_NOBITS = 1, 2, 3, 4, 7, 8
 SHF_WRITE, SHF_ALLOC, SHF_EXECINSTR, SHF_MERGE, SHF_STRINGS, SHF_INFO_LINK, SHF_TLS = 1, 2, 4, 0x10, 0x20, 0x40, 0x400
@@ -82,9 +83,9 @@ def section_traits(machine: Machine, name: str) -> tuple[int, int, int, int]:
     if name.startswith(".rodata.cst"):
         size = int(match[1]) if (match := re.match(r"\.rodata\.cst(\d+)", name)) else 8
         return SHT_PROGBITS, alloc | SHF_MERGE, size, size
-    if name.startswith((".rodata", ".gcc_except_table", ".eh_frame")):
-        return SHT_PROGBITS, alloc, 0, 8
-    return SHT_PROGBITS, alloc | write, 0, 8
+    if name.startswith((".rodata", ".rdata", ".xdata", ".rsrc", ".idata", ".gcc_except_table", ".eh_frame")):
+        return SHT_PROGBITS, alloc, 0, 4 if machine is X86 else 8
+    return SHT_PROGBITS, alloc | write, 0, 4 if machine is X86 else 8
 
 
 def _section_order(machine: Machine, name: str) -> tuple[int, str]:
@@ -505,11 +506,36 @@ def _switch(project: Project, target: str, platform) -> Image:
                  relaxed=relaxed)
 
 
+def _win32(project: Project, target: str, platform) -> Image:
+    from . import pe as pe_mod
+    from .program import Program
+    program = Program.from_project(project, target)
+    image_pe = program.image
+    functions = [Entry(f.address, f.size, f.name, f.scope) for f in program.functions]
+    data = [Entry(o.address, o.size, o.name, o.scope, o.data) for o in program.objects]
+    data += [Entry(o.address, 0, o.name, o.scope) for o in program.labels if o.address not in program.function_index]
+    for va, imp_name in image_pe.imports.items():
+        if va not in program.function_index:
+            data.append(Entry(va, 4, imp_name, "global", "ptr"))
+    text = lambda address: f"{address:08X}"
+    symbols = Symbols(functions, data, text)
+
+    def code(start: int, size: int, resolved) -> tuple[list, dict[int, int]]:
+        return pe_mod.code_relocations(image_pe, start, size, resolved)
+
+    return Image(X86, 0, program.read, symbols, program.in_image, code,
+                 lambda start, end: data_pointers(program.read, start, end, symbols, program.in_image,
+                                                  program.in_code, "<"),
+                 text, program.section_of, imports=dict(image_pe.imports))
+
+
 def _image(project: Project, target: str) -> Image:
     from .platform import for_target
     platform = for_target(project.target(target))
     if platform.name == "switch":
         return _switch(project, target, platform)
+    if platform.name == "win32":
+        return _win32(project, target, platform)
     if platform.name == "gamecube":
         from . import rel
         return rel.image(project, target) if rel.is_module(project.target(target)) else _gamecube(project, target)
@@ -690,6 +716,8 @@ def write_unit(image: Image, cut: Cut, path: Path, plan: Plan | None = None) -> 
                 name = names.get(target - addend, name)
             if got:
                 addend = 0
+            elif image.machine is X86 and kind == 2:  # R_386_PC32: ELF addend includes -4 from next instruction
+                addend -= 4
             references[name] += 1
             relocations[section_name].append((cut.offset(section_name, offset), kind, symbol_index(name), addend))
     defined = 0

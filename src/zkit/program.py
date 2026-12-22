@@ -15,7 +15,7 @@ from typing import Iterable
 
 from .platform import Platform
 
-CODE_SECTIONS = (".init", ".text")
+CODE_SECTIONS = (".init", ".text", ".text$x")
 
 
 @dataclass(frozen=True)

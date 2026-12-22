@@ -89,7 +89,11 @@ class Platform:
     @property
     def cite_hint(self) -> str:
         """A character every cited address contains (a fast filter before the regex)."""
-        return "8" if self.name == "gamecube" else f"{self.base >> 32:X}"[:1] or "0"
+        if self.name == "gamecube":
+            return "8"
+        if self.name == "win32":
+            return "0"
+        return f"{self.base >> 32:X}"[:1] or "0"
 
     def cite_value(self, group: str) -> int:
         value = int(group, 16)
@@ -233,18 +237,68 @@ def demangle_itanium(names: list[str]) -> list[str | None]:
     return [line if line != name else None for name, line in zip(names, lines)]
 
 
+class Win32(Platform):
+    name = "win32"
+    pointer_size = 4
+    endian = "<"
+    base = 0
+    digits = 8
+    ghidra_language = "x86:LE:32:default"
+    unit_alignment = 4
+    references = "x86-32 call/jmp rel32 and absolute disp32/imm32 operands"
+
+    def open(self, path: Path):
+        from .pe import Pe
+        return Pe.load(path)
+
+    def sections(self, image) -> list[Section]:
+        return [Section(s.kind, s.address, s.size) for s in image.sections if s.size > 0]
+
+    def calls(self, image, start: int, size: int) -> list[tuple[int, int]]:
+        from .pe import direct_calls
+        return direct_calls(image, start, size)
+
+    def addresses(self, image, start: int, size: int, context: dict) -> list[tuple[int, int, str]]:
+        from .pe import code_addresses
+        return code_addresses(image, start, size)
+
+    def indirect_calls(self, image, start: int, size: int) -> int:
+        from .pe import indirect_calls
+        return indirect_calls(image, start, size)
+
+    def data_pointers(self, image) -> Iterable[tuple[int, int]]:
+        for section in image.sections:
+            if section.kind != "data" or section.raw_size < 4:
+                continue
+            raw = image.raw[section.raw_offset:section.raw_offset + section.raw_size - section.raw_size % 4]
+            for index, word in enumerate(struct.unpack(f"<{len(raw) // 4}I", raw)):
+                if image.in_image(word):
+                    yield section.address + index * 4, word
+
+    def in_image(self, image, value: int) -> bool:
+        return image.in_image(value)
+
+    def cite_pattern(self) -> str:
+        return r"(?<![0-9A-Fa-f])(?:0x)?(00[4-9A-Fa-f][0-9A-Fa-f]{5})(?![0-9A-Fa-f])"
+
+
 def platform_name(target: dict) -> str:
-    """A target's platform, "gamecube" or "switch", however its project spells it."""
+    """A target's platform, "gamecube", "switch", or "win32", however its project spells it."""
     kind = (target.get("platform") or "gamecube").lower()
     if kind in ("gamecube", "wii", "gc"):
         return "gamecube"
     if kind in ("switch", "nx"):
         return "switch"
-    raise ValueError(f"Unknown platform {kind!r}; use gamecube or switch")
+    if kind in ("win32", "pe", "pe32", "x86", "windows"):
+        return "win32"
+    raise ValueError(f"Unknown platform {kind!r}; use gamecube, switch, or win32")
 
 
 def for_target(target: dict) -> Platform:
-    if platform_name(target) == "gamecube":
+    name = platform_name(target)
+    if name == "gamecube":
         return GameCube()
+    if name == "win32":
+        return Win32()
     base = target.get("base", SWITCH_BASE)
     return Switch(int(base, 0) if isinstance(base, str) else int(base))

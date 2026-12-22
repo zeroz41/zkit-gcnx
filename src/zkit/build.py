@@ -56,14 +56,18 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "cflags": ["--target=aarch64-none-elf", "-march=armv8-a+crc+crypto", "-mtune=cortex-a57", "-fPIC",
                    "-fasynchronous-unwind-tables"],
         "includes": ["include", "src"]},
+    "win32": {
+        "compilers": "build/compilers", "compiler": "MSVC7.1", "wrapper": "wibo",
+        "cflags": ["/MT", "/O2"],
+        "includes": ["include", "src"]},
 }
 # What `zkit new` writes for a game's own choices, to confirm or change with its first matched functions: a release
 # build, without exceptions or RTTI.
-STARTING_CFLAGS = {"gamecube": [], "switch": ["-O3", "-fno-exceptions", "-fno-rtti", "-std=gnu++17"]}
+STARTING_CFLAGS = {"gamecube": [], "switch": ["-O3", "-fno-exceptions", "-fno-rtti", "-std=gnu++17"], "win32": []}
 IMPORTS = "imports.txt"   # beside the target objects of a `relax` target: the module's imported names, one a line
 UNIT_KEYS = {"compiler", "cflags", "extra_cflags", "includes", "compiler_version", "source_root", "clang_plugins",
              "clang_patches", "header_patches", "compiler_download", "optimizer", "optimizer_version",
-             "optimizer_patches"}
+             "optimizer_patches", "wrapper", "sdk_include", "sdk_lib"}
 
 
 def words(value: str | list[str] | None) -> list[str]:
@@ -255,10 +259,25 @@ def compilers_folder(root: Path, config: dict[str, Any]) -> Path:
 
 def compiler(root: Path, config: dict[str, Any]) -> tuple[Path | None, str]:
     """(executable or None, what was looked for) of a unit's compiler: GameCube, the CodeWarrior version folder
-    under `compilers`; Switch, the clang path or name."""
+    under `compilers`; Win32, the MSVC/ICL compiler under `compilers` or an explicit exe path; Switch, clang."""
     if config["platform"] == "gamecube":
         path = compilers_folder(root, config) / config["compiler"] / "mwcceppc.exe"
         return (path if path.is_file() else None), str(path)
+    if config["platform"] == "win32":
+        direct = _tool(root, config["compiler"])
+        if direct is not None:
+            return direct, config["compiler"]
+        base = compilers_folder(root, config) / config["compiler"]
+        for rel in (
+            "BIN/icl.exe", "BIN/ICL.EXE", "BIN/CL.EXE", "BIN/cl.exe",
+            "bin/icl.exe", "bin/CL.EXE", "bin/cl.exe",
+            "VC98/Bin/CL.EXE", "VC98/Bin/cl.exe",
+            "icl.exe", "CL.EXE", "cl.exe",
+        ):
+            cand = base / rel
+            if cand.is_file():
+                return cand, str(cand)
+        return None, str(base / "BIN" / "CL.EXE")
     return _tool(root, config["compiler"]), config["compiler"]
 
 
@@ -530,7 +549,7 @@ def linker(root: Path, config: dict[str, Any]) -> Path | None:
 
 def wrapper(root: Path, config: dict[str, Any]) -> tuple[Path | None, bool]:
     """(program that runs Windows compilers here, whether one is needed): none on Windows, else `wrapper`."""
-    if os.name == "nt" or config["platform"] != "gamecube":
+    if os.name == "nt" or config["platform"] not in ("gamecube", "win32"):
         return None, False
     if config.get("wrapper") not in (None, "wibo"):
         return _tool(root, config["wrapper"]), True
@@ -699,6 +718,9 @@ def configure(project: Project, repository: str | None = None, only: str | None 
     ninja.rule("mwcc", "$cc $cflags -MMD -c $in -o $basedir" + (
         f" && {_command(python)} depfile $basefile.d $out" if os.name != "nt" else ""),
         depfile="$basefile.d", deps="gcc", description="MWCC $out")
+    ninja.rule("win32cc", _command(python) + " win32cc --out $out --coff $coff --dep $out.d --wrapper $wrapper "
+               "--compiler $cc --include $incdir --lib $libdir --ide $idedir -- $cflags -- $in",
+               depfile="$out.d", deps="gcc", description="WIN32CC $out")
     ninja.rule("clang", "$cc $cflags -MMD -MF $out.d -c $in -o $out", depfile="$out.d", deps="gcc",
                description="CC $out")
     # `trap`: the compile, then its object's traps written as the original's compiler writes them (`apply_trap`)
@@ -766,6 +788,7 @@ def configure(project: Project, repository: str | None = None, only: str | None 
                 staged.append(step["stage"])
             ninja.build([step["out"]], step["rule"], [step["stage"]["copy"] if step.get("stage") else f"src/{unit}"],
                         implicit=step["implicit"],
+                        implicit_outputs=step.get("implicit_outputs", ()),
                         variables={"cc": _command(step["cc"]), "cflags": _command(step["flags"]),
                                    **step.get("variables", {}), **variables})
             compiled.append(step["out"])
@@ -953,6 +976,88 @@ def _compile(root: Path, config: dict[str, Any], unit: str, paths: Layout, found
         argv = [*cc, *flags, "-c", source, "-o", Path(out).parent.as_posix()]
         return {"rule": "mwcc", "cc": cc, "flags": flags, "argv": argv, "out": out,
                 "implicit": [_relative(p, root) for p in (run, exe) if p]}
+    if config["platform"] == "win32":
+        run, needed = wrapper(root, config)
+        if needed and run is None and "wrapper" not in found:
+            found["wrapper"] = None
+            notes.append(f"{config.get('wrapper') or 'wibo'} not found: it runs the Windows compilers here "
+                         "(`zkit build --download` fetches wibo; or set build.wrapper)")
+        kit_root = exe.parent.parent if exe and exe.parent.name.upper() == "BIN" else (
+            compilers_folder(root, config) / config["compiler"]
+        )
+        comp_root = compilers_folder(root, config)
+
+        def _resolve_sdk(val: Any, fallback_sub: str) -> list[str]:
+            if val:
+                items = [val] if isinstance(val, str) else list(val)
+                out_dirs = []
+                for item in items:
+                    p = Path(item).expanduser()
+                    out_dirs.append(str(p if p.is_absolute() else (root / p)))
+                return out_dirs
+            out_dirs: list[str] = []
+            for sub in (fallback_sub, fallback_sub.lower(), f"VC98/{fallback_sub.capitalize()}", f"VC98/{fallback_sub}"):
+                own = kit_root / sub
+                if own.is_dir():
+                    out_dirs.append(str(own))
+                    break
+            vc71_root = comp_root / "MSVC7.1"
+            if not out_dirs or kit_root.name.upper().startswith("ICL"):
+                for sub in (fallback_sub, fallback_sub.lower()):
+                    vc71 = vc71_root / sub
+                    if vc71.is_dir() and str(vc71) not in out_dirs:
+                        out_dirs.append(str(vc71))
+                        break
+            psdk = vc71_root / "PlatformSDK" / fallback_sub.lower()
+            if psdk.is_dir() and str(psdk) not in out_dirs:
+                out_dirs.append(str(psdk))
+            dx_root = comp_root / "DirectX8.1"
+            if dx_root.is_dir():
+                dx_sub = dx_root / fallback_sub.lower()
+                if dx_sub.is_dir():
+                    out_dirs.append(str(dx_sub))
+                elif fallback_sub == "INCLUDE" and (dx_root / "d3d8.h").is_file():
+                    out_dirs.append(str(dx_root))
+            return out_dirs or [str(kit_root / fallback_sub)]
+
+        sdk_incs = _resolve_sdk(config.get("sdk_include"), "INCLUDE")
+        sdk_libs = _resolve_sdk(config.get("sdk_lib"), "LIB")
+        ide_dir = kit_root / "IDE"
+        if not ide_dir.is_dir():
+            for alt_ide in (kit_root / "Common" / "MSDev98" / "Bin", exe.parent if exe else kit_root / "BIN"):
+                if alt_ide.is_dir():
+                    ide_dir = alt_ide
+                    break
+        inc_list = [*sdk_incs, *(str(root / folder) for folder in includes)]
+        coff_out = f"{paths.src}/{stem(unit)}.obj"
+        flags = words(config["cflags"]) + config["extra_cflags"]
+        wrapper_str = _relative(run, root) if run else (config.get("wrapper") or "wibo") if needed else "-"
+        cc_str = _relative(exe, root) if exe else str(compiler(root, config)[1])
+        argv = [*([wrapper_str] if wrapper_str != "-" else []), cc_str, "/nologo", *flags, "/c", source, f"/Fo{coff_out}"]
+        return {
+            "rule": "win32cc",
+            "cc": [cc_str],
+            "flags": flags,
+            "argv": argv,
+            "out": out,
+            "implicit": [_relative(p, root) for p in (run, exe) if p],
+            "implicit_outputs": [coff_out],
+            "variables": {
+                "coff": _command([coff_out]),
+                "wrapper": _command([wrapper_str]),
+                "incdir": _command([";".join(inc_list)]),
+                "libdir": _command([";".join(sdk_libs)]),
+                "idedir": _command([str(ide_dir)]),
+            },
+            "win32": {
+                "wrapper": wrapper_str,
+                "compiler": cc_str,
+                "include": inc_list,
+                "lib": sdk_libs,
+                "ide": str(ide_dir),
+                "cflags": flags,
+            },
+        }
     if config.get("optimizer") and config.get("clang_plugins"):
         # a plugin's passes would run in the compiler, whose passes build.optimizer turns off
         raise ValueError(f"{unit}: build.optimizer and build.clang_plugins together: the plugin's passes would run "
@@ -1174,6 +1279,18 @@ def _link(ninja: Ninja, project: Project, name: str, target: dict[str, Any], con
         ninja.build([nso], "zkit_nxlink", implicit=[splits, *inputs], implicit_outputs=[record],
                     variables={"target": name, "outdir": _command([paths.link])})
         return [nso]
+    if config["platform"] == "win32":
+        exe_name = Path(target["original"]).name
+        ninja.rule("zkit_win32link", _command(zkit) + " --target $target link --out $outdir",
+                   description="ZKIT LINK $target", restat="1")
+        exe_out, record = f"{paths.link}/{exe_name}", f"{paths.link}/link.json"
+        splits = _relative(project.file(target["repository"], target["splits"]), root)
+        ninja.build([exe_out], "zkit_win32link", implicit=[splits, *inputs], implicit_outputs=[record],
+                    variables={"target": name, "outdir": _command([paths.link])})
+        if not target.get("sha1"):
+            return [exe_out]
+        ninja.build([f"{paths.dir}/ok"], "sha1", [exe_out], variables={"sha1": target["sha1"]})
+        return [exe_out, f"{paths.dir}/ok"]
     if config["platform"] != "gamecube":
         return []
     if not has_link():
@@ -1333,7 +1450,7 @@ def health(project: Project, name: str) -> list[tuple[str, str, str, str]]:
         rows.append(("ok" if permuter else "warn", f"{name}: decomp-permuter", str(permuter or "not found"),
                      "zkit build --download   # fetches decomp-permuter"))
     record = root / layout(name, target).dir / "link" / "link.json"
-    if config["platform"] == "switch" and record.is_file():   # the last build's link
+    if config["platform"] in ("switch", "win32") and record.is_file():   # the last build's link
         linked = json.loads(record.read_text(encoding="utf-8"))
         rows.append(("ok" if linked.get("identical") else "fail", f"{name}: rebuilt module",
                      ("identical to the original" if linked.get("identical") else "NOT identical to the original")
@@ -1366,10 +1483,152 @@ def check_sha1(path: Path, expected: str, stamp: Path) -> int:
     return 0
 
 
+def _winpath(path: str) -> str:
+    if os.name == "nt":
+        return path
+    if re.match(r"^[A-Za-z]:", path):
+        return path
+    resolved = str(Path(path).resolve()).replace("/", "\\")
+    return "Z:" + resolved if resolved.startswith("\\") else "Z:\\" + resolved
+
+
+def _posix_from_win(path: str) -> str:
+    text = path.strip().replace("\\", "/")
+    if re.match(r"^[zZ]:/", text):
+        return text[2:]
+    return text
+
+
+def exec_win32cc(
+    src: Path,
+    out_elf: Path,
+    out_coff: Path,
+    compiler_exe: Path,
+    cflags: list[str],
+    inc_dirs: list[str],
+    lib_dirs: list[str],
+    ide_dir: Path | None = None,
+    wrapper_cmd: str = "-",
+    dep_file: Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[int, str, list[str]]:
+    """Invoke a Win32 C/C++ compiler (MSVC/ICL), convert COFF `.obj` to ELF `.o`, and return `(rc, output, cmd)`."""
+    from .coff import coff_to_elf
+
+    out_elf.parent.mkdir(parents=True, exist_ok=True)
+    out_coff.parent.mkdir(parents=True, exist_ok=True)
+    if dep_file is not None:
+        dep_file.parent.mkdir(parents=True, exist_ok=True)
+
+    cc_path = compiler_exe.resolve()
+    bin_dir = cc_path.parent
+    ide_path = ide_dir.resolve() if ide_dir is not None else bin_dir
+    env = dict(os.environ)
+    env.pop("WIBO_DEBUG", None)
+    if wrapper_cmd and Path(wrapper_cmd).name.lower().startswith("wine"):
+        env["WINEDEBUG"] = "-all"
+        env["DISPLAY"] = ""
+    lic = bin_dir / "intel.lic"
+    if lic.is_file() and not env.get("INTEL_LICENSE_FILE"):
+        env["INTEL_LICENSE_FILE"] = _winpath(str(lic))
+    env["INCLUDE"] = ";".join(_winpath(p) for p in inc_dirs if p)
+    env["LIB"] = ";".join(_winpath(p) for p in lib_dirs if p and p != "-")
+    if os.name == "nt":
+        env["PATH"] = f"{bin_dir};{ide_path};{env.get('PATH', '')}"
+    else:
+        env["PATH"] = f"{bin_dir}:{ide_path}:{env.get('PATH', '')}"
+        env["WINEPATH"] = f"{_winpath(str(bin_dir))};{_winpath(str(ide_path))}"
+
+    # VC 6.0 (cl 12.00) does not implement /showIncludes
+    is_vc6 = "msvc6" in str(cc_path).lower() or "vc60" in str(cc_path).lower()
+    cmd: list[str] = []
+    if wrapper_cmd and wrapper_cmd != "-":
+        cmd.append(wrapper_cmd)
+    cmd.append(str(cc_path))
+    cmd.append("/nologo")
+    if dep_file is not None and not is_vc6:
+        cmd.append("/showIncludes")
+    cmd += [
+        *cflags,
+        "/c",
+        _winpath(str(src)),
+        "/Fo" + _winpath(str(out_coff)),
+    ]
+    res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    deps: list[str] = []
+    out_lines: list[str] = []
+    for line in (res.stdout or "").splitlines():
+        if line.startswith("Note: including file:"):
+            inc = _posix_from_win(line.split("Note: including file:", 1)[1])
+            if inc and inc not in deps:
+                deps.append(inc)
+        elif line.strip() != src.name:
+            out_lines.append(line)
+    msg = "\n".join(out_lines)
+    if res.returncode != 0 and res.stderr:
+        msg = (msg + "\n" + res.stderr).strip() if msg else res.stderr.strip()
+    if res.returncode != 0 or not out_coff.is_file():
+        return res.returncode or 1, msg, cmd
+    if dep_file is not None:
+        escaped_deps = " \\\n  ".join(d.replace(" ", "\\ ") for d in deps)
+        dep_file.write_text(f"{out_elf}: {escaped_deps}\n", encoding="utf-8")
+    coff_to_elf(out_coff, out_elf)
+    return 0, msg, cmd
+
+
+def run_win32cc(argv: list[str]) -> int:
+    """Compile one Win32 C/C++ translation unit with MSVC/ICL (via wibo/wine on POSIX), emit a Ninja depfile from
+    `/showIncludes`, and convert the resulting COFF `.obj` to an ELF i386 `.o` for `objdiff-cli`."""
+    import argparse
+
+    # Split argv at `--`: opts -- cflags -- src
+    parts: list[list[str]] = [[]]
+    for tok in argv:
+        if tok == "--":
+            parts.append([])
+        else:
+            parts[-1].append(tok)
+    if len(parts) < 3 or not parts[2]:
+        print("win32cc: expected OPTIONS -- CFLAGS -- SOURCE", file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(prog="win32cc")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--coff", required=True)
+    ap.add_argument("--dep", required=True)
+    ap.add_argument("--wrapper", required=True)
+    ap.add_argument("--compiler", required=True)
+    ap.add_argument("--include", required=True)
+    ap.add_argument("--lib", required=True)
+    ap.add_argument("--ide", required=True)
+    ns = ap.parse_args(parts[0])
+    cflags = parts[1]
+    src = Path(parts[2][0])
+    inc_dirs = [p for p in ns.include.split(";") if p]
+    lib_dirs = [p for p in ns.lib.split(";") if p and p != "-"]
+    ide_dir = Path(ns.ide) if ns.ide and ns.ide != "-" else None
+    rc, msg, _ = exec_win32cc(
+        src=src,
+        out_elf=Path(ns.out),
+        out_coff=Path(ns.coff),
+        compiler_exe=Path(ns.compiler),
+        cflags=cflags,
+        inc_dirs=inc_dirs,
+        lib_dirs=lib_dirs,
+        ide_dir=ide_dir,
+        wrapper_cmd=ns.wrapper,
+        dep_file=Path(ns.dep),
+    )
+    if msg:
+        print(msg, file=sys.stderr if rc else sys.stdout)
+    return rc
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[0] == "depfile":
         fix_depfile(Path(argv[1]), argv[2])
         return 0
+    if len(argv) > 1 and argv[0] == "win32cc":
+        return run_win32cc(argv[1:])
     if len(argv) == 4 and argv[0] == "sha1":
         return check_sha1(Path(argv[1]), argv[2], Path(argv[3]))
     if len(argv) in (5, 6) and argv[0] == "views":   # LIST: the compiled objects under SRC, one per line;

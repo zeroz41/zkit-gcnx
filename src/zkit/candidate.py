@@ -185,13 +185,51 @@ def _compile(project: Project, target: str, unit: dict, text: str, work: Path,
     as the unit's file (or as `name`: a fold compiles under the folded unit's file name): (the object or None, the
     command, its messages)."""
     from . import build
-    argv, workdir, source_arg = compile_command(project, target, unit)
     root = project.root(project.target(target)["repository"])
-    source_path = root / ((unit.get("metadata") or {}).get("source_path") or _planned_source(project, target, unit))
+    rel_src = (unit.get("metadata") or {}).get("source_path") or _planned_source(project, target, unit)
+    source_path = root / rel_src
     staged = work / (name or source_path.name)   # same basename: static initializer names embed it
     staged.parent.mkdir(parents=True, exist_ok=True)
     named = _original_name(project, target, root, source_path)   # the build's `source_root`: as its copy reads
     staged.write_bytes(build.stage(text.encode("utf-8"), named) if named else text.encode("utf-8"))
+
+    if platform_name(project.target(target)) == "win32":
+        config = project.target(target)
+        unit_rel = rel_src[len("src/"):] if rel_src.startswith("src/") else rel_src
+        step = build._compile(root, build.unit_settings(build.settings(config), unit_rel), unit_rel,
+                              build.layout(target, config), {}, [])
+        w32 = step["win32"]
+        out_elf = work / (staged.stem + ".o")
+        out_coff = work / (staged.stem + ".obj")
+        extra_incs = [str(p) for p in [*(includes or []), source_path.parent]]
+        inc_dirs = [*extra_incs, *w32["include"]]
+        cc_path = Path(w32["compiler"])
+        if not cc_path.is_absolute():
+            cc_path = root / cc_path
+        wrapper_cmd = w32["wrapper"]
+        if wrapper_cmd and wrapper_cmd != "-" and not Path(wrapper_cmd).is_absolute() and "/" in wrapper_cmd:
+            wrapper_cmd = str((root / wrapper_cmd).resolve())
+        rc, message, cmd = build.exec_win32cc(
+            src=staged,
+            out_elf=out_elf,
+            out_coff=out_coff,
+            compiler_exe=cc_path,
+            cflags=w32["cflags"],
+            inc_dirs=inc_dirs,
+            lib_dirs=w32["lib"],
+            ide_dir=Path(w32["ide"]) if w32["ide"] and w32["ide"] != "-" else None,
+            wrapper_cmd=wrapper_cmd,
+            dep_file=None,
+            cwd=root,
+        )
+        if rc != 0 or not out_elf.is_file():
+            if rc in (-31, 159) or "Bad system call" in message:
+                message = ("the compiler was killed by the sandbox (SIGSYS): rerun this command with permission to "
+                           "run the compiler outside the sandbox\n" + message[-800:])
+            return None, shlex.join(cmd), message
+        return out_elf, shlex.join(cmd), message
+
+    argv, workdir, source_arg = compile_command(project, target, unit)
     command, expected = _restage(argv, source_arg, staged, work, source_path.parent, workdir, includes)
     backend = _backend(project, target, root, source_path)
     result = build.run_compile(command, backend, cwd=workdir, capture_output=True, text=True, encoding="utf-8",
@@ -229,7 +267,14 @@ def compare(project: Project, target: str, unit: dict, name: str, text: str, kee
             out.update(compiled=False, errors=message[-3000:])
             return out
         names = {s.name for s in Elf.load(built).symbols if s.kind == "func"}
-        base = name if name in names else placeholder_partner(name, names)
+        if name in names:
+            base = name
+        elif ("_" + name) in names:
+            base = "_" + name
+        elif name.startswith("_") and not name.startswith("__") and name[1:] in names:
+            base = name[1:]
+        else:
+            base = placeholder_partner(name, names)
         diff = objects.function_diff(root / unit["target_path"], built, name, base_name=base,
                                      labels=objects.label_reader(project, target),
                                      imports=objects.relaxed_imports(project, target))
@@ -300,8 +345,14 @@ def check_unit(project: Project, target: str, query: str, candidate: Path,
         names = {s.name for s in Elf.load(built).symbols if s.kind == "func"}
         rows = []
         for symbol in sorted((s for s in original.symbols if s.kind == "func" and s.size), key=lambda s: s.value):
-            base = symbol.name if symbol.name in names else (structor_partner(symbol.name)
-                                                             or placeholder_partner(symbol.name, names))
+            if symbol.name in names:
+                base = symbol.name
+            elif ("_" + symbol.name) in names:
+                base = "_" + symbol.name
+            elif symbol.name.startswith("_") and not symbol.name.startswith("__") and symbol.name[1:] in names:
+                base = symbol.name[1:]
+            else:
+                base = structor_partner(symbol.name) or placeholder_partner(symbol.name, names)
             if base not in names:
                 rows.append({"function": symbol.name, "exact": False, "missing": True})
                 continue
@@ -314,7 +365,8 @@ def check_unit(project: Project, target: str, query: str, candidate: Path,
         debt = quality.findings(text, quality.patterns(project, project.target(target)["repository"]))
         debt, out["placeholders"] = symbol_placeholders(connect(project), target, debt)
         out["debt"] = sorted({item["label"] for item in debt})
-        if link and platform_name(project.target(target)) == "switch":
+        plat = platform_name(project.target(target))
+        if link and plat == "switch":
             from .delink import read_units
             from .nxlink import link_unit
             config = project.target(target)
@@ -322,6 +374,15 @@ def check_unit(project: Project, target: str, query: str, candidate: Path,
             name = next((u.name for u in read_units(splits) if u.name.rsplit(".", 1)[0] == unit["name"]), None)
             out["link"] = link_unit(project, target, name, built) if name else {"linked": False,
                                                                                   "problems": ["no split unit"]}
+        elif link and plat == "win32":
+            from .delink import read_units
+            from .win32link import link_unit as win32_link_unit
+            config = project.target(target)
+            splits = project.file(config["repository"], config["splits"])
+            name = next((u.name for u in read_units(splits) if u.name.rsplit(".", 1)[0] == unit["name"]), None)
+            coff_built = built.with_suffix(".obj")
+            out["link"] = win32_link_unit(project, target, name, coff_built) if (name and coff_built.is_file()) else {
+                "linked": False, "problems": ["no split unit or COFF object"]}
         if out.get("link", {}).get("linked"):      # the link placed every byte where the original has it: a
             for row in rows:                         # difference in relocation names only reaches the same thing
                 if not row["exact"] and row.get("reloc_only"):

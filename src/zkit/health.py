@@ -321,6 +321,23 @@ def doctor(project: Project) -> dict:
                                  if twice else "every global or weak name at one address",
                                  "name each address on its own evidence; `zkit check` lists them when the file "
                                  "changes" if twice else ""))
+        elif for_target(target).name == "win32":
+            try:
+                import capstone
+                cs_ver = getattr(capstone, "__version__", "installed")
+            except ImportError:
+                cs_ver = None
+            rows.append(_row("ok" if cs_ver else "fail", "disassembly",
+                             f"capstone {cs_ver} (x86-32)" if cs_ver else "capstone not installed",
+                             "pip install capstone"))
+            symbols = project.file(repo, target["symbols"]) if target.get("symbols") else None
+            if symbols is not None and symbols.is_file():
+                from .gc import duplicate_names, symbol_lines
+                twice = sorted(duplicate_names(symbol_lines(symbols.read_text(encoding="utf-8", errors="replace"))))
+                rows.append(_row("fail" if twice else "ok", f"{name}: symbol names",
+                                 f"{len(twice)} global or weak name(s) at two or more addresses: " + ", ".join(twice[:4])
+                                 if twice else "every global or weak name at one address",
+                                 "give each address a unique name" if twice else ""))
         else:
             from .inspect_dol import _objdump
             tool = _objdump(project)

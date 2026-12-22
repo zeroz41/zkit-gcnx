@@ -1081,7 +1081,11 @@ def _compiled(data: dict) -> str:
         out.append(f"original | compiled from +0x{max(0, first - 8):X}:")
         pick = lambda lines: [l for l in lines if re.match(r"\s*[0-9a-f]+:", l)]
         a, b = pick(data["original_asm"]), pick(data["compiled_asm"])
-        start = max(0, first // 4 - 2)
+        if data.get("machine") == "x86":
+            start = next((i for i, l in enumerate(a) if int(l.strip().split(":", 1)[0], 16) >= first), 0)
+            start = max(0, start - 2)
+        else:
+            start = max(0, first // 4 - 2)
         for x, y in list(zip(a, b))[start:start + 16]:
             out.append(f"  {x.strip()[:60]:<60} | {y.strip()[:60]}")
     return "\n".join(out)
@@ -1469,6 +1473,22 @@ def nxlink(data: dict) -> str:
     if data.get("first_difference"):
         d = data["first_difference"]
         lines.append(f"first difference at {d['address']}: ours {d['ours']}, original {d['original']}")
+    if data.get("report_updated"):
+        lines.append("the report now marks the linked units complete")
+    return "\n".join(lines)
+
+
+def win32link(data: dict) -> str:
+    verdict = "== the original" if data["identical"] else "!= the original"
+    lines = [
+        f"{data['compiled_units']} compiled object(s) placed; "
+        f"{len(data['linked_units'])} of {data['total_units']} unit(s) linked from source",
+        f"{data['output']}: {verdict} (SHA-1 {data['sha1']})",
+    ]
+    for u in data.get("units", []):
+        if not u["linked"]:
+            why = "; ".join((u["problems"] + u["gaps"])[:3])
+            lines.append(f"  not linked {u['name']}: {why}")
     if data.get("report_updated"):
         lines.append("the report now marks the linked units complete")
     return "\n".join(lines)
