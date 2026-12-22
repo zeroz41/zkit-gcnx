@@ -24,6 +24,7 @@ from .coff import (
     CoffSection,
     IMAGE_REL_I386_DIR32,
     IMAGE_REL_I386_REL32,
+    IMAGE_SCN_LNK_COMDAT,
     IMAGE_SCN_MEM_WRITE,
 )
 from .delink import read_units
@@ -61,7 +62,8 @@ def _resolve_import_va(name: str, imp_by_bare: dict[str, int]) -> int | None:
 
 def _symbol_va_table(pe: Pe, symbols_path: Path | None) -> tuple[dict[str, int], dict[int, str], dict[str, int]]:
     """Build exact `name -> VA`, `VA -> name`, and `bare_import_name -> VA` tables from symbols.txt + PE IAT."""
-    name_to_va: dict[str, int] = {}
+    # Standard Win32 x86 linker-defined absolute symbols (`fs:[__except_list]` == `fs:[0]`).
+    name_to_va: dict[str, int] = {"__except_list": 0}
     va_to_name: dict[int, str] = {}
     imp_by_bare: dict[str, int] = {}
     for va, imp_name in pe.imports.items():
@@ -108,11 +110,16 @@ def _place_coff_unit(
 
     # 1. Determine VA placement for each COFF section from its defined global/static symbols
     sec_va: dict[int, int] = {}
+    unplaced_secs: list[CoffSection] = []
     for sec in alloc_secs:
         defs = sorted(defs_by_sec.get(sec.index, []), key=lambda s: s.value)
         placed_va: int | None = None
         for sym in defs:
             va = name_to_va.get(sym.name)
+            if va is None and sym.name.startswith("??_G"):
+                va = name_to_va.get("??_E" + sym.name[4:])
+            elif va is None and sym.name.startswith("??_E"):
+                va = name_to_va.get("??_G" + sym.name[4:])
             if va is not None:
                 candidate = va - sym.value
                 if placed_va is None:
@@ -122,18 +129,87 @@ def _place_coff_unit(
                         f"{sec.name}: conflicting placement for {sym.name} (0x{candidate:08X} vs 0x{placed_va:08X})"
                     )
         if placed_va is None:
-            # Unplaced read-only literal sections (float constants __real@*, strings $SG*, COMDAT .rdata)
-            # are verified byte-for-byte against PsoBB.exe's .rdata when referenced by relocations below.
-            is_ro_literal = (
-                not sec.is_code
-                and not sec.is_nobits
-                and not (sec.characteristics & IMAGE_SCN_MEM_WRITE)
-                and not sec.relocations
-            )
-            if defs and not is_ro_literal:
-                res.problems.append(f"{sec.name}: no symbol in symbols.txt ({defs[0].name})")
+            unplaced_secs.append(sec)
             continue
         sec_va[sec.index] = placed_va
+
+    # 1b. Discover placement of unit-owned compiler-generated local sections (SEH scope tables `$T*`,
+    # EH4 unwind thunks `$L*` in `.text$x`, FuncInfo `$T*` in `.xdata$x`) transitively from placed sections,
+    # strictly bounded to this unit's own carved ranges in splits.txt. Every byte & reloc of discovered
+    # sections is still verified strictly in step 2 below.
+    def _in_unit_range(va: int, length: int) -> bool:
+        for spans in unit_ranges.values():
+            for lo, hi in spans:
+                if lo <= va and va + length <= hi:
+                    return True
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for sec in alloc_secs:
+            base_va = sec_va.get(sec.index)
+            if base_va is None or sec.is_nobits:
+                continue
+            for rel in sec.relocations:
+                coff_sym = obj.symbols[rel.symbol_index] if rel.symbol_index < len(obj.symbols) else None
+                if coff_sym is None or coff_sym.section <= 0 or coff_sym.section in sec_va:
+                    continue
+                target_sec = sec_by_idx.get(coff_sym.section)
+                if target_sec is None or target_sec.is_nobits:
+                    continue
+                is_local_gen = (
+                    "$" in coff_sym.name
+                    or coff_sym.storage_class == 3
+                    or target_sec.name in (".text$x", ".xdata$x")
+                )
+                if not is_local_gen or rel.offset + 4 > len(sec.data):
+                    continue
+                addend = struct.unpack_from("<i", sec.data, rel.offset)[0]
+                site_va = base_va + rel.offset
+                try:
+                    if rel.type == IMAGE_REL_I386_DIR32:
+                        orig_slot = struct.unpack("<I", pe.read(site_va, 4))[0]
+                        target_va = (orig_slot - addend) & 0xFFFFFFFF
+                    elif rel.type == IMAGE_REL_I386_REL32:
+                        orig_disp = struct.unpack("<i", pe.read(site_va, 4))[0]
+                        target_va = (site_va + 4 + orig_disp - addend) & 0xFFFFFFFF
+                    else:
+                        continue
+                except ValueError:
+                    continue
+                cand_va = target_va - coff_sym.value
+                eff_len = len(target_sec.data)
+                if target_sec.is_code:
+                    while eff_len > 0 and target_sec.data[eff_len - 1] in (0x90, 0xCC):
+                        eff_len -= 1
+                if _in_unit_range(cand_va, eff_len):
+                    sec_va[target_sec.index] = cand_va
+                    changed = True
+
+    # Report unplaced non-literal sections, ignoring unreferenced COMDATs stripped by link.exe /OPT:REF
+    referenced_secs: set[int] = set()
+    for sec in alloc_secs:
+        if sec.index not in sec_va:
+            continue
+        for rel in sec.relocations:
+            coff_sym = obj.symbols[rel.symbol_index] if rel.symbol_index < len(obj.symbols) else None
+            if coff_sym is not None and coff_sym.section > 0:
+                referenced_secs.add(coff_sym.section)
+
+    for sec in unplaced_secs:
+        if sec.index in sec_va:
+            continue
+        defs = sorted(defs_by_sec.get(sec.index, []), key=lambda s: s.value)
+        is_ro_literal = (
+            not sec.is_code
+            and not sec.is_nobits
+            and not (sec.characteristics & IMAGE_SCN_MEM_WRITE)
+            and not sec.relocations
+        )
+        is_dead_comdat = bool(sec.characteristics & IMAGE_SCN_LNK_COMDAT) and sec.index not in referenced_secs
+        if defs and not is_ro_literal and not is_dead_comdat:
+            res.problems.append(f"{sec.name}: no symbol in symbols.txt ({defs[0].name})")
 
     def _verify_ro_literal(site_va: int, addend: int, coff_sym) -> int | None:
         """Strictly verify an unplaced read-only COMDAT literal (float/double/string) byte-for-byte against .rdata."""
@@ -201,6 +277,10 @@ def _place_coff_unit(
                 target_va = _verify_ro_literal(site_va, addend, coff_sym)
             else:
                 target_va = name_to_va.get(coff_sym.name)
+                if target_va is None and coff_sym.name.startswith("??_E"):
+                    target_va = name_to_va.get("??_G" + coff_sym.name[4:])
+                elif target_va is None and coff_sym.name.startswith("??_G"):
+                    target_va = name_to_va.get("??_E" + coff_sym.name[4:])
                 if target_va is None and imp_by_bare is not None:
                     target_va = _resolve_import_va(coff_sym.name, imp_by_bare)
             if target_va is None:
