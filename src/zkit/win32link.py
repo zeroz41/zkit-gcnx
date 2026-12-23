@@ -455,6 +455,37 @@ def _place_coff_unit(
     return res
 
 
+_X86_NOPS = (
+    b"\x8d\xb4\x26\x00\x00\x00\x00",  # lea esi, [esi+eiz*1+0] (7B ICL8 align)
+    b"\x8d\xbc\x27\x00\x00\x00\x00",  # lea edi, [edi+eiz*1+0] (7B)
+    b"\x8d\xb6\x00\x00\x00\x00",      # lea esi, [esi+0] (6B)
+    b"\x8d\xbf\x00\x00\x00\x00",      # lea edi, [edi+0] (6B)
+    b"\x8d\x74\x26\x00",              # lea esi, [esi+eiz*1+0] (4B)
+    b"\x8d\x7c\x27\x00",              # lea edi, [edi+eiz*1+0] (4B)
+    b"\x8d\x76\x00",                  # lea esi, [esi+0] (3B)
+    b"\x8d\x40\x00",                  # lea eax, [eax+0] (3B)
+    b"\x8d\x49\x00",                  # lea ecx, [ecx+0] (3B)
+    b"\x66\x90",                      # xchg ax, ax (2B)
+    b"\x8b\xc0",                      # mov eax, eax (2B)
+    b"\x89\xf6",                      # mov esi, esi (2B)
+    b"\x90",                          # nop (1B)
+    b"\xcc",                          # int3 (1B)
+    b"\x00",                          # zero pad (1B)
+)
+
+
+def _is_x86_pad(raw: bytes) -> bool:
+    i = 0
+    while i < len(raw):
+        for nop in _X86_NOPS:
+            if raw.startswith(nop, i):
+                i += len(nop)
+                break
+        else:
+            return False
+    return True
+
+
 def _check_gap(pe: Pe, sec_name: str, lo: int, hi: int, gaps: list[str]) -> None:
     length = hi - lo
     try:
@@ -462,8 +493,9 @@ def _check_gap(pe: Pe, sec_name: str, lo: int, hi: int, gaps: list[str]) -> None
     except ValueError:
         gaps.append(f"{sec_name} 0x{lo:08X}..0x{hi:08X} ({length} B)")
         return
-    # Allow up to 16 bytes of standard alignment padding (0x00, 0x90, 0xCC)
-    if length <= 16 and all(b in (0x00, 0x90, 0xCC) for b in raw):
+    # Allow up to 16 bytes of standard alignment padding (0x00, 0x90, 0xCC, or x86 multi-byte NOPs in code)
+    if length <= 16 and (all(b in (0x00, 0x90, 0xCC) for b in raw)
+                         or (sec_name.startswith(".text") and _is_x86_pad(raw))):
         return
     gaps.append(f"{sec_name} 0x{lo:08X}..0x{hi:08X} ({length} B) not from compiled object")
 
