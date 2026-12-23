@@ -137,6 +137,14 @@ def _place_coff_unit(
     sec_va: dict[int, int] = {}
     bss_sym_va: dict[tuple[int, int], int] = {}
     unplaced_secs: list[CoffSection] = []
+    def _in_unit_range(va: int, length: int) -> bool:
+        for spans in unit_ranges.values():
+            for lo, hi in spans:
+                if lo <= va and va + length <= hi:
+                    return True
+        return False
+
+    external_comdat_secs: set[int] = set()
     for sec in alloc_secs:
         defs = sorted(defs_by_sec.get(sec.index, []), key=lambda s: s.value)
         if sec.is_nobits and defs:
@@ -175,18 +183,17 @@ def _place_coff_unit(
         if placed_va is None:
             unplaced_secs.append(sec)
             continue
+        # If a COMDAT section resolved to a VA outside this unit's carved ranges, link.exe folded
+        # this duplicate COMDAT into another TU — do not place it here; resolve references via symbols.txt.
+        if (sec.characteristics & IMAGE_SCN_LNK_COMDAT) and unit_ranges and not _in_unit_range(placed_va, 1):
+            external_comdat_secs.add(sec.index)
+            continue
         sec_va[sec.index] = placed_va
 
     # 1b. Discover placement of unit-owned compiler-generated local sections (SEH scope tables `$T*`,
     # EH4 unwind thunks `$L*` in `.text$x`, FuncInfo `$T*` in `.xdata$x`) transitively from placed sections,
     # strictly bounded to this unit's own carved ranges in splits.txt. Every byte & reloc of discovered
     # sections is still verified strictly in step 2 below.
-    def _in_unit_range(va: int, length: int) -> bool:
-        for spans in unit_ranges.values():
-            for lo, hi in spans:
-                if lo <= va and va + length <= hi:
-                    return True
-        return False
 
     changed = True
     while changed:
@@ -297,11 +304,21 @@ def _place_coff_unit(
         except ValueError:
             return None
         if pe_bytes != lit_bytes:
-            res.problems.append(
-                f"{coff_sym.name}: read-only literal mismatch at 0x{orig_va:08X} "
-                f"(compiled {lit_bytes[:16].hex()} != original {pe_bytes[:16].hex()})"
-            )
-            return None
+            # ICL8 pads the last float/double literal in a COFF .rdata section with trailing zeros
+            # to 16-byte section alignment, while link.exe packs 4B/8B float literals tightly.
+            matched_trimmed = False
+            if end_off == len(lit_sec.data) and coff_sym.name.startswith(("_2il0floatpacket", "__real@")):
+                for trim_len in (4, 8):
+                    if len(lit_bytes) > trim_len and lit_bytes[trim_len:] == b"\x00" * (len(lit_bytes) - trim_len):
+                        if pe_bytes[:trim_len] == lit_bytes[:trim_len]:
+                            matched_trimmed = True
+                            break
+            if not matched_trimmed:
+                res.problems.append(
+                    f"{coff_sym.name}: read-only literal mismatch at 0x{orig_va:08X} "
+                    f"(compiled {lit_bytes[:16].hex()} != original {pe_bytes[:16].hex()})"
+                )
+                return None
         return orig_va
 
     # 2. Relocate each placed section strictly (ZERO silent original-byte adoption!)
@@ -340,11 +357,13 @@ def _place_coff_unit(
                 continue
             addend = struct.unpack_from("<i", buf, rel.offset)[0]
             site_va = base_va + rel.offset
-            # Resolve target VA strictly: defined inside this COFF object, verified read-only literal, or global/IAT
+            # Resolve target VA strictly: defined inside this COFF object, external folded COMDAT, verified read-only literal, or global/IAT
             if coff_sym.section > 0 and (coff_sym.section, coff_sym.value) in bss_sym_va:
                 target_va = bss_sym_va[(coff_sym.section, coff_sym.value)]
             elif coff_sym.section > 0 and coff_sym.section in sec_va:
                 target_va = sec_va[coff_sym.section] + coff_sym.value
+            elif coff_sym.section > 0 and coff_sym.section in external_comdat_secs:
+                target_va = _lookup_va(coff_sym.name)
             elif coff_sym.section > 0 and rel.type == IMAGE_REL_I386_DIR32:
                 target_va = _verify_ro_literal(site_va, addend, coff_sym)
             else:
