@@ -135,9 +135,28 @@ def _place_coff_unit(
 
     # 1. Determine VA placement for each COFF section from its defined global/static symbols
     sec_va: dict[int, int] = {}
+    bss_sym_va: dict[tuple[int, int], int] = {}
     unplaced_secs: list[CoffSection] = []
     for sec in alloc_secs:
         defs = sorted(defs_by_sec.get(sec.index, []), key=lambda s: s.value)
+        if sec.is_nobits and defs:
+            # COFF packs static & global .bss symbols into one SHT_NOBITS section, while link.exe
+            # may place them at independent .bss VAs. Place each symbol strictly at its symbols.txt VA.
+            resolved_any = False
+            for idx_d, sym in enumerate(defs):
+                va = _lookup_va(sym.name)
+                if va is not None:
+                    bss_sym_va[(sec.index, sym.value)] = va
+                    next_off = defs[idx_d + 1].value if idx_d + 1 < len(defs) else sec.raw_size
+                    span_sz = max(1, next_off - sym.value)
+                    # Record exact covered span later in step 2
+                    resolved_any = True
+                else:
+                    res.problems.append(f"{sec.name}: no symbol in symbols.txt ({sym.name})")
+            if resolved_any and all((sec.index, s.value) in bss_sym_va for s in defs):
+                # Mark as handled via per-symbol placement (use first sym's base if contiguous)
+                sec_va[sec.index] = bss_sym_va[(sec.index, defs[0].value)] - defs[0].value
+            continue
         placed_va: int | None = None
         for sym in defs:
             va = _lookup_va(sym.name)
@@ -226,28 +245,43 @@ def _place_coff_unit(
         if sec.index in sec_va:
             continue
         defs = sorted(defs_by_sec.get(sec.index, []), key=lambda s: s.value)
+        is_string_comdat = (
+            not sec.is_code
+            and not sec.is_nobits
+            and not sec.relocations
+            and bool(defs)
+            and defs[0].name.startswith("??_C@")
+        )
         is_ro_literal = (
             not sec.is_code
             and not sec.is_nobits
             and not (sec.characteristics & IMAGE_SCN_MEM_WRITE)
             and not sec.relocations
-        )
+        ) or is_string_comdat
         is_dead_comdat = bool(sec.characteristics & IMAGE_SCN_LNK_COMDAT) and sec.index not in referenced_secs
         if defs and not is_ro_literal and not is_dead_comdat:
             res.problems.append(f"{sec.name}: no symbol in symbols.txt ({defs[0].name})")
 
     def _verify_ro_literal(site_va: int, addend: int, coff_sym) -> int | None:
-        """Strictly verify an unplaced read-only COMDAT literal (float/double/string) byte-for-byte against .rdata."""
+        """Strictly verify an unplaced read-only literal (float/double/string) byte-for-byte against .rdata."""
         lit_sec = sec_by_idx.get(coff_sym.section)
-        if (
-            lit_sec is None
-            or lit_sec.is_code
-            or lit_sec.is_nobits
-            or (lit_sec.characteristics & IMAGE_SCN_MEM_WRITE)
-            or lit_sec.relocations
-        ):
+        if lit_sec is None or lit_sec.is_code or lit_sec.is_nobits or lit_sec.relocations:
             return None
-        lit_bytes = lit_sec.data[coff_sym.value:]
+        is_string_comdat = coff_sym.name.startswith("??_C@")
+        if (lit_sec.characteristics & IMAGE_SCN_MEM_WRITE) and not is_string_comdat:
+            return None
+        # Slice only this literal (up to the next symbol in lit_sec, not to EOF of .rdata)
+        sec_defs = sorted({s.value for s in defs_by_sec.get(lit_sec.index, [])})
+        end_off = len(lit_sec.data)
+        for off in sec_defs:
+            if off > coff_sym.value:
+                end_off = off
+                break
+        lit_bytes = lit_sec.data[coff_sym.value:end_off]
+        if is_string_comdat:
+            nul = lit_bytes.find(b"\x00")
+            if nul >= 0:
+                lit_bytes = lit_bytes[: nul + 1]
         if not lit_bytes:
             return None
         try:
@@ -277,8 +311,19 @@ def _place_coff_unit(
         if base_va is None:
             continue
         if sec.is_nobits:
-            covered.append((base_va, base_va + sec.raw_size))
-            res.data_bytes += sec.raw_size
+            defs = sorted(defs_by_sec.get(sec.index, []), key=lambda s: s.value)
+            if defs and any((sec.index, s.value) in bss_sym_va for s in defs):
+                for idx_d, sym in enumerate(defs):
+                    sva = bss_sym_va.get((sec.index, sym.value))
+                    if sva is None:
+                        continue
+                    next_off = defs[idx_d + 1].value if idx_d + 1 < len(defs) else sec.raw_size
+                    span_sz = max(1, next_off - sym.value)
+                    covered.append((sva, sva + span_sz))
+                    res.data_bytes += span_sz
+            else:
+                covered.append((base_va, base_va + sec.raw_size))
+                res.data_bytes += sec.raw_size
             continue
 
         buf = bytearray(sec.data)
@@ -296,7 +341,9 @@ def _place_coff_unit(
             addend = struct.unpack_from("<i", buf, rel.offset)[0]
             site_va = base_va + rel.offset
             # Resolve target VA strictly: defined inside this COFF object, verified read-only literal, or global/IAT
-            if coff_sym.section > 0 and coff_sym.section in sec_va:
+            if coff_sym.section > 0 and (coff_sym.section, coff_sym.value) in bss_sym_va:
+                target_va = bss_sym_va[(coff_sym.section, coff_sym.value)]
+            elif coff_sym.section > 0 and coff_sym.section in sec_va:
                 target_va = sec_va[coff_sym.section] + coff_sym.value
             elif coff_sym.section > 0 and rel.type == IMAGE_REL_I386_DIR32:
                 target_va = _verify_ro_literal(site_va, addend, coff_sym)
@@ -328,11 +375,17 @@ def _place_coff_unit(
         if not sec_ok:
             continue
 
-        # Trim trailing alignment pad on code sections before strict byte compare
+        # Trim trailing alignment pad on code sections (or trailing zero section-alignment pad on .data)
         effective_len = len(buf)
         if sec.is_code:
             while effective_len > 0 and buf[effective_len - 1] in (0x90, 0xCC):
                 effective_len -= 1
+        elif sec.name in (".data", ".rdata"):
+            for spans in unit_ranges.values():
+                for lo, hi in spans:
+                    if lo == base_va and hi - lo < effective_len and all(b == 0 for b in buf[hi - lo :]):
+                        effective_len = hi - lo
+                        break
         try:
             orig_bytes = pe.read(base_va, effective_len)
         except ValueError as exc:
