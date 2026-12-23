@@ -60,12 +60,15 @@ def _resolve_import_va(name: str, imp_by_bare: dict[str, int]) -> int | None:
     return imp_by_bare.get(bare)
 
 
-def _symbol_va_table(pe: Pe, symbols_path: Path | None) -> tuple[dict[str, int], dict[int, str], dict[str, int]]:
-    """Build exact `name -> VA`, `VA -> name`, and `bare_import_name -> VA` tables from symbols.txt + PE IAT."""
+def _symbol_va_table(
+    pe: Pe, symbols_path: Path | None
+) -> tuple[dict[str, int], dict[int, str], dict[str, int], list[tuple[str, int]]]:
+    """Build exact `name -> VA`, `VA -> name`, `bare_import_name -> VA`, and all `(name, VA)` pairs."""
     # Standard Win32 x86 linker-defined absolute symbols (`fs:[__except_list]` == `fs:[0]`).
     name_to_va: dict[str, int] = {"__except_list": 0}
     va_to_name: dict[int, str] = {}
     imp_by_bare: dict[str, int] = {}
+    all_syms: list[tuple[str, int]] = []
     for va, imp_name in pe.imports.items():
         name_to_va[imp_name] = va
         va_to_name[va] = imp_name
@@ -73,6 +76,7 @@ def _symbol_va_table(pe: Pe, symbols_path: Path | None) -> tuple[dict[str, int],
             imp_by_bare[imp_name[6:]] = va
     if symbols_path and symbols_path.is_file():
         for sym in read_symbols(symbols_path):
+            all_syms.append((sym.name, sym.address))
             if sym.scope != "local" or sym.name not in name_to_va:
                 name_to_va[sym.name] = sym.address
                 # Also index standard cdecl `_name` alias if symbol is undecorated (and vice versa)
@@ -81,7 +85,7 @@ def _symbol_va_table(pe: Pe, symbols_path: Path | None) -> tuple[dict[str, int],
                 elif sym.name.startswith("_") and not sym.name.startswith("__"):
                     name_to_va.setdefault(sym.name[1:], sym.address)
             va_to_name.setdefault(sym.address, sym.name)
-    return name_to_va, va_to_name, imp_by_bare
+    return name_to_va, va_to_name, imp_by_bare, all_syms
 
 
 def _place_coff_unit(
@@ -92,9 +96,30 @@ def _place_coff_unit(
     coff_path: Path,
     name_to_va: dict[str, int],
     imp_by_bare: dict[str, int] | None = None,
+    all_syms: list[tuple[str, int]] | None = None,
 ) -> UnitResult:
     """Strictly place and relocate one compiled COFF object onto `out_img`."""
     res = UnitResult(name=unit_name, compiled=True)
+    # Per-unit symbol overrides: local/TU-owned symbols (e.g. `___sti__$E`, `__init_0`, static globals)
+    # inside THIS unit's carved ranges take precedence over identically-named locals in other units.
+    local_name_to_va: dict[str, int] = {}
+    if all_syms:
+        spans_flat = [span for spans in unit_ranges.values() for span in spans]
+        for sname, sva in all_syms:
+            for lo, hi in spans_flat:
+                if lo <= sva < hi:
+                    local_name_to_va.setdefault(sname, sva)
+                    if not sname.startswith(("_", "?", "@")):
+                        local_name_to_va.setdefault("_" + sname, sva)
+                    elif sname.startswith("_") and not sname.startswith("__"):
+                        local_name_to_va.setdefault(sname[1:], sva)
+                    break
+
+    def _lookup_va(sname: str) -> int | None:
+        va = local_name_to_va.get(sname)
+        if va is not None:
+            return va
+        return name_to_va.get(sname)
     try:
         obj = CoffObject.parse(coff_path.read_bytes())
     except Exception as exc:
@@ -115,11 +140,11 @@ def _place_coff_unit(
         defs = sorted(defs_by_sec.get(sec.index, []), key=lambda s: s.value)
         placed_va: int | None = None
         for sym in defs:
-            va = name_to_va.get(sym.name)
+            va = _lookup_va(sym.name)
             if va is None and sym.name.startswith("??_G"):
-                va = name_to_va.get("??_E" + sym.name[4:])
+                va = _lookup_va("??_E" + sym.name[4:])
             elif va is None and sym.name.startswith("??_E"):
-                va = name_to_va.get("??_G" + sym.name[4:])
+                va = _lookup_va("??_G" + sym.name[4:])
             if va is not None:
                 candidate = va - sym.value
                 if placed_va is None:
@@ -276,11 +301,11 @@ def _place_coff_unit(
             elif coff_sym.section > 0 and rel.type == IMAGE_REL_I386_DIR32:
                 target_va = _verify_ro_literal(site_va, addend, coff_sym)
             else:
-                target_va = name_to_va.get(coff_sym.name)
+                target_va = _lookup_va(coff_sym.name)
                 if target_va is None and coff_sym.name.startswith("??_E"):
-                    target_va = name_to_va.get("??_G" + coff_sym.name[4:])
+                    target_va = _lookup_va("??_G" + coff_sym.name[4:])
                 elif target_va is None and coff_sym.name.startswith("??_G"):
-                    target_va = name_to_va.get("??_E" + coff_sym.name[4:])
+                    target_va = _lookup_va("??_E" + coff_sym.name[4:])
                 if target_va is None and imp_by_bare is not None:
                     target_va = _resolve_import_va(coff_sym.name, imp_by_bare)
             if target_va is None:
@@ -394,7 +419,7 @@ def link(
 
     pe = Pe.load(original_path)
     out_img = bytearray(pe.raw)
-    name_to_va, _, imp_by_bare = _symbol_va_table(pe, symbols_path)
+    name_to_va, _, imp_by_bare, all_syms = _symbol_va_table(pe, symbols_path)
     units = read_units(splits_path)
 
     unit_results: list[UnitResult] = []
@@ -406,7 +431,7 @@ def link(
         if not coff_path.is_file():
             continue
         compiled_count += 1
-        res = _place_coff_unit(pe, out_img, unit.name, unit.ranges, coff_path, name_to_va, imp_by_bare)
+        res = _place_coff_unit(pe, out_img, unit.name, unit.ranges, coff_path, name_to_va, imp_by_bare, all_syms)
         unit_results.append(res)
         if res.linked:
             linked_units.append(u_stem)
@@ -470,11 +495,11 @@ def link_unit(project: Project, target: str, unit_name: str, coff_path: Path) ->
     symbols_path = project.file(repo, config["symbols"]) if config.get("symbols") else None
     pe = Pe.load(original_path)
     out_img = bytearray(pe.raw)
-    name_to_va, _, imp_by_bare = _symbol_va_table(pe, symbols_path)
+    name_to_va, _, imp_by_bare, all_syms = _symbol_va_table(pe, symbols_path)
     unit = next((u for u in read_units(splits_path) if u.name == unit_name), None)
     if unit is None:
         return {"linked": False, "problems": [f"unit {unit_name!r} not in splits.txt"], "gaps": []}
-    res = _place_coff_unit(pe, out_img, unit.name, unit.ranges, coff_path, name_to_va, imp_by_bare)
+    res = _place_coff_unit(pe, out_img, unit.name, unit.ranges, coff_path, name_to_va, imp_by_bare, all_syms)
     return {
         "linked": res.linked,
         "code_bytes": res.code_bytes,
