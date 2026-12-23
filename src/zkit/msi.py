@@ -137,7 +137,18 @@ def list_files(stream_dir: Path) -> list[tuple[str, str, str]]:
 
 
 def find_7z() -> str:
+    import os
+
     found = shutil.which("7z") or shutil.which("7zz") or shutil.which("7za")
+    if not found and os.name == "nt":
+        for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                     os.environ.get("LocalAppData"), r"C:\Program Files", r"C:\Program Files (x86)"):
+            if not root:
+                continue
+            for rel in ("7-Zip\\7z.exe", "Programs\\7-Zip\\7z.exe"):
+                cand = Path(root) / rel
+                if cand.is_file():
+                    return str(cand)
     if not found:
         raise ValueError("7z is required to unpack this Windows compiler archive (install p7zip / 7zip)")
     return found

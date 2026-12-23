@@ -1485,7 +1485,7 @@ def check_sha1(path: Path, expected: str, stamp: Path) -> int:
 
 def _winpath(path: str) -> str:
     if os.name == "nt":
-        return path
+        return path.replace("/", "\\")
     if re.match(r"^[A-Za-z]:", path):
         return path
     resolved = str(Path(path).resolve()).replace("/", "\\")
@@ -1529,6 +1529,8 @@ def exec_win32cc(
         env["WINEDEBUG"] = "-all"
         env["DISPLAY"] = ""
     lic = bin_dir / "intel.lic"
+    if not lic.is_file():
+        lic = bin_dir.parent / "intel.lic"
     if lic.is_file() and not env.get("INTEL_LICENSE_FILE"):
         env["INTEL_LICENSE_FILE"] = _winpath(str(lic))
     env["INCLUDE"] = ";".join(_winpath(p) for p in inc_dirs if p)
@@ -1571,7 +1573,7 @@ def exec_win32cc(
         return res.returncode or 1, msg, cmd
     if dep_file is not None:
         escaped_deps = " \\\n  ".join(d.replace(" ", "\\ ") for d in deps)
-        dep_file.write_text(f"{out_elf}: {escaped_deps}\n", encoding="utf-8")
+        dep_file.write_text(f"{out_elf.as_posix()}: {escaped_deps}\n", encoding="utf-8")
     coff_to_elf(out_coff, out_elf)
     return 0, msg, cmd
 
